@@ -12,6 +12,7 @@ SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `
 ### Changed
 
 - 源仓库没有任何分支和 tag 时不再记 `ERROR` 使整轮失败（此前 `git show-ref` 对空仓库返回非零退出码），改为记 `WARNING` 并跳过该仓库的 snapshot、`git fsck` 与异地推送。
+- `git_proxy` 不再把代理拼进 URL，改为 clone/fetch 时经 `url.…insteadOf` 临时重写：mirror 的 origin 从此始终保存原始源 URL，修改代理配置不需要改动 origin；旧版本拼接生成的 origin 无需迁移，行为不变。
 
 ## [1.0.0] - 2026-10-02
 

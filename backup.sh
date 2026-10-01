@@ -265,10 +265,16 @@ for ((i = 0; i < REPO_COUNT; i++)); do
         continue
     fi
 
+    # 代理不拼接进 URL，而是在 clone/fetch 时用 url.<代理><源URL>.insteadOf=<源URL>
+    # 临时重写：mirror 的 origin 始终保存原始源 URL，修改代理不会碰 origin 信息。
+    # 经环境变量传配置（GIT_CONFIG_*），避免 URL 含 "=" 时命令行 -c 解析出错。
+    clone_env=()
     if [ -n "$GIT_PROXY" ]; then
-        remote_url="${GIT_PROXY}${url}"
-    else
-        remote_url="$url"
+        clone_env=(
+            GIT_CONFIG_COUNT=1
+            "GIT_CONFIG_KEY_0=url.${GIT_PROXY}${url}.insteadOf"
+            "GIT_CONFIG_VALUE_0=$url"
+        )
     fi
 
     repo_path="$REPO_ROOT/$name.git"
@@ -276,12 +282,15 @@ for ((i = 0; i < REPO_COUNT; i++)); do
 
     log ""
     log "========== $name =========="
-    log "Remote: $remote_url"
+    log "Remote: $url"
+    if [ -n "$GIT_PROXY" ]; then
+        log "Proxy: ${GIT_PROXY}（经 insteadOf 临时重写，origin 保持原始 URL）"
+    fi
 
     # 首次 mirror
     if [ ! -d "$repo_path" ]; then
         log "创建 mirror"
-        git clone --mirror "$remote_url" "$repo_path" || {
+        env "${clone_env[@]}" git clone --mirror "$url" "$repo_path" || {
             log "ERROR $name : clone 失败（Git 退出码: $?）"
             HAD_ERRORS=1
             continue
@@ -301,7 +310,7 @@ for ((i = 0; i < REPO_COUNT; i++)); do
 
     # 更新
     log "fetch 开始"
-    git -C "$repo_path" fetch --all || {
+    env "${clone_env[@]}" git -C "$repo_path" fetch --all || {
         log "ERROR $name : fetch 失败（Git 退出码: $?）"
         HAD_ERRORS=1
         continue

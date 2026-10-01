@@ -185,6 +185,57 @@ function Assert-GitSuccess
     }
 }
 
+function Set-GitProxyEnv
+{
+    param(
+        [string]$ConfigKey,
+        [string]$ConfigValue
+    )
+
+    $script:SavedGitConfigCount = $env:GIT_CONFIG_COUNT
+    $script:SavedGitConfigKey0 = $env:GIT_CONFIG_KEY_0
+    $script:SavedGitConfigValue0 = $env:GIT_CONFIG_VALUE_0
+
+    $env:GIT_CONFIG_COUNT = "1"
+    $env:GIT_CONFIG_KEY_0 = $ConfigKey
+    $env:GIT_CONFIG_VALUE_0 = $ConfigValue
+}
+
+function Clear-GitProxyEnv
+{
+    # 幂等：恢复 Set-GitProxyEnv 保存的原值；未设置过时移除变量
+    if ($null -eq $script:SavedGitConfigCount)
+    {
+        Remove-Item Env:\GIT_CONFIG_COUNT -ErrorAction SilentlyContinue
+    }
+    else
+    {
+        $env:GIT_CONFIG_COUNT = $script:SavedGitConfigCount
+    }
+
+    if ($null -eq $script:SavedGitConfigKey0)
+    {
+        Remove-Item Env:\GIT_CONFIG_KEY_0 -ErrorAction SilentlyContinue
+    }
+    else
+    {
+        $env:GIT_CONFIG_KEY_0 = $script:SavedGitConfigKey0
+    }
+
+    if ($null -eq $script:SavedGitConfigValue0)
+    {
+        Remove-Item Env:\GIT_CONFIG_VALUE_0 -ErrorAction SilentlyContinue
+    }
+    else
+    {
+        $env:GIT_CONFIG_VALUE_0 = $script:SavedGitConfigValue0
+    }
+
+    $script:SavedGitConfigCount = $null
+    $script:SavedGitConfigKey0 = $null
+    $script:SavedGitConfigValue0 = $null
+}
+
 function Save-ProtectedRefs
 {
     param(
@@ -398,16 +449,15 @@ try
                 throw "仓库配置必须包含非空 name 和 url"
             }
 
+            # 代理不拼接进 URL，而是在 clone/fetch 时用 url.<代理><源URL>.insteadOf=
+            # <源URL> 临时重写：mirror 的 origin 始终保存原始源 URL，修改代理不会
+            # 碰 origin 信息。经环境变量传配置（GIT_CONFIG_*），避免 URL 含 "=" 时
+            # 命令行 -c 解析出错。
             if ($GitProxy -ne "")
             {
-                $RemoteUrl =
-                    $GitProxy +
-                    $Url
-            }
-            else
-            {
-                $RemoteUrl =
-                    $Url
+                Set-GitProxyEnv `
+                    -ConfigKey "url.$GitProxy$Url.insteadOf" `
+                    -ConfigValue $Url
             }
 
             $RepoPath =
@@ -421,7 +471,12 @@ try
 
             Log ""
             Log "========== $Name =========="
-            Log "Remote: $RemoteUrl"
+            Log "Remote: $Url"
+
+            if ($GitProxy -ne "")
+            {
+                Log "Proxy: ${GitProxy}（经 insteadOf 临时重写，origin 保持原始 URL）"
+            }
 
             # ----------------------
             # 首次 mirror
@@ -433,7 +488,7 @@ try
 
                 & git clone `
                     --mirror `
-                    $RemoteUrl `
+                    $Url `
                     $RepoPath
                 Assert-GitSuccess "clone"
             }
@@ -459,6 +514,10 @@ try
             Assert-GitSuccess "fetch"
 
             Log "fetch 完成"
+
+            # 源仓库的 fetch 已结束，立即清除代理重写环境变量，
+            # 避免影响后续对异地端的 ls-remote / push
+            Clear-GitProxyEnv
 
             # ----------------------
             # 空源仓库

@@ -89,7 +89,7 @@ copy config.example.json config.json      # Windows
 字段说明：
 
 - `backup_root`：本地备份根目录；应位于可靠磁盘，而非唯一的数据副本。两个平台都支持以 `~/` 开头（自动展开为用户主目录），也接受绝对路径或相对路径（相对路径按启动脚本时的工作目录解析）。
-- `git_proxy`：可选。非空时直接拼在源仓库 URL 前，适用于 URL 代理形式（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理）；首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。
+- `git_proxy`：可选。非空时，clone 和 fetch 会通过 `url.<git_proxy><url>.insteadOf=<url>` 临时重写访问地址（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理），mirror 的 origin 始终保存原始源 URL，修改代理不会改动 origin。首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。
 - `snapshot_keep_days`：refs 文本快照保留天数。缺省或 `null` 视为 `0`；必须是整数（接受整数字符串如 `"30"`），其他值会在启动时直接报错并以退出码 `1` 结束。设为 `0` 或负数表示不自动清理。
 - `offsite_mirror_url`：当前仓库的异地 bare Git 仓库地址。空字符串表示不启用异地复制。每个仓库都必须使用独立的目标地址。
 - `repositories`：需备份的仓库列表。`name` 用于本地目录名，`url` 是源仓库地址。
