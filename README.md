@@ -1,0 +1,273 @@
+# SafelyClone
+
+SafelyClone 是一个 Git 仓库备份工具：按一份配置把多个远程仓库保存为本地 bare mirror，并在每次从源仓库更新**之前**，把所有分支和 tag 的当前 ref 固定到 mirror 内的 `refs/backup/<run-id>/…`。因此即使源仓库误删了分支、被强制推送改写了历史、甚至被清空重建，旧提交在备份中仍然可达，可以随时恢复。
+
+同一套工具有两个平台实现，读取同一份 `config.json`：
+
+- `backup.ps1` — Windows（PowerShell 5 / 7）
+- `backup.sh` — Linux（bash ≥ 4.4）
+
+> 备份并不等于已经异地容灾。必须配置 `offsite_mirror_url` 并确认日志中出现“异地 mirror 推送完成”，才有第二份独立副本。
+
+## 平台差异一览
+
+| 项目 | backup.ps1（Windows） | backup.sh（Linux） |
+| --- | --- | --- |
+| 运行环境 | PowerShell 5 / 7 | bash ≥ 4.4（GNU coreutils / GNU date） |
+| 配置文件解析 | 内置 ConvertFrom-Json | python3（无需 jq） |
+| 定时任务 | 任务计划程序（schtasks） | cron |
+
+两个脚本行为保持一致，备份产物（`repos/`、`snapshots/`、`logs/` 以及 mirror 内的 `refs/backup/*`）在两个平台之间完全通用且逐字节一致：一端备份出的 mirror 可以直接拿到另一端继续更新或用于恢复。
+
+## 依赖
+
+**Windows**：安装 Git for Windows 即可，JSON 解析由 PowerShell 内置完成，无额外依赖。
+
+**Linux** 需要 `bash`（≥ 4.4，主流发行版默认满足）、`git` 和 `python3`（仅用于解析 `config.json`）。
+
+Debian / Ubuntu：
+
+```bash
+sudo apt install git python3
+```
+
+RHEL / CentOS / Fedora：
+
+```bash
+sudo yum install git python3
+```
+
+## 目录与产物
+
+设 `backup_root` 为 `~/SafelyClone`（Windows 下如 `C:\Users\<user>\SafelyClone`），单个仓库名为 `my-project`：
+
+```text
+<backup_root>/
+├── repos/my-project.git/               # bare mirror，实际 Git 对象与 refs
+├── snapshots/my-project-<run-id>.txt   # 每轮 fetch 后的 refs 清单
+└── logs/backup.log                     # 运行日志
+```
+
+每次运行都会在 mirror 内写入类似下面的保护 ref：
+
+```text
+refs/backup/20260808-120000-123/heads/main
+refs/backup/20260808-120000-123/heads/release
+refs/backup/20260808-120000-123/tags/v1.4.0
+refs/backup/20260808-120000-123/default-head
+```
+
+这些 ref 指向 **fetch 前** 的提交，因此在源端分支被强制改写或删除时，旧提交仍保持可达；`git gc` 不会把仍被这些 ref 引用的对象清除。保护 ref 默认不自动删除。`snapshots/*.txt` 仅用于审计，会按 `snapshot_keep_days` 清理，不能替代保护 ref。
+
+## 配置
+
+首次使用时，先把模板复制为实际配置（两个平台的脚本读取同一份）：
+
+```bash
+cp config.example.json config.json        # Linux
+copy config.example.json config.json      # Windows
+```
+
+`config.json` 记录你的真实仓库列表，已被 `.gitignore` 排除，不会进入版本库。编辑它：
+
+```json
+{
+  "backup_root": "~/SafelyClone",
+  "git_proxy": "https://your-proxy.example/",
+  "snapshot_keep_days": 30,
+  "repositories": [
+    {
+      "name": "my-project",
+      "url": "https://github.com/yourname/my-project",
+      "offsite_mirror_url": "ssh://git@backup-host.example/srv/git/my-project.git"
+    }
+  ]
+}
+```
+
+字段说明：
+
+- `backup_root`：本地备份根目录；应位于可靠磁盘，而非唯一的数据副本。两个平台都支持以 `~/` 开头（自动展开为用户主目录），也接受绝对路径或相对路径（相对路径按启动脚本时的工作目录解析）。
+- `git_proxy`：可选。非空时直接拼在源仓库 URL 前，适用于 URL 代理形式（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理）；首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。
+- `snapshot_keep_days`：refs 文本快照保留天数。缺省或 `null` 视为 `0`；必须是整数（接受整数字符串如 `"30"`），其他值会在启动时直接报错并以退出码 `1` 结束。设为 `0` 或负数表示不自动清理。
+- `offsite_mirror_url`：当前仓库的异地 bare Git 仓库地址。空字符串表示不启用异地复制。每个仓库都必须使用独立的目标地址。
+- `repositories`：需备份的仓库列表。`name` 用于本地目录名，`url` 是源仓库地址。
+
+### 异地 mirror 的要求
+
+脚本在本地 `git fsck --full` 成功后执行：
+
+```text
+git push --mirror <offsite_mirror_url>
+```
+
+因此目标必须是**专用于该一个源仓库的可写 bare Git 仓库**，例如另一台主机、NAS、独立的 Git 服务或单独的私有镜像仓库。`--mirror` 会让异地端 refs 与本地 mirror 对齐，可能删除异地端额外创建的 refs；不要让多人在这个目标仓库上开发，也不要多个源仓库共用同一个目标。
+
+推荐用 SSH 地址和 SSH key/凭据管理器认证。不要把访问令牌写进 `config.json`。
+
+## 运行与成功判定
+
+Windows PowerShell：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\backup.ps1
+# 或 PowerShell 7
+pwsh -File .\backup.ps1
+```
+
+Linux：
+
+```bash
+bash backup.sh
+# 或先赋予执行权限再直接运行
+chmod +x backup.sh
+./backup.sh
+```
+
+成功时退出码为 `0`，且日志末尾为：
+
+```text
+========== Backup Finished ==========
+```
+
+任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，脚本会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
+
+首次运行只会保存“首次克隆时已经存在”的状态；如果仓库在第一次成功备份前就被清空，脚本无法凭空恢复旧历史。
+
+### 定时运行
+
+cron（Linux）：
+
+```cron
+# 每天 02:00 运行；日志由脚本自己写入 <backup_root>/logs/backup.log
+0 2 * * * "/path/to/SafelyClone/backup.sh"
+```
+
+若担心 cron 环境缺少 PATH，可写成：
+
+```cron
+0 2 * * * /usr/bin/env bash "/path/to/SafelyClone/backup.sh" >> /tmp/safelyclone-cron.log 2>&1
+```
+
+Windows 任务计划程序：
+
+```powershell
+schtasks /Create /TN "SafelyClone" /SC DAILY /ST 02:00 /TR "powershell -ExecutionPolicy Bypass -File C:\path\to\SafelyClone\backup.ps1"
+```
+
+## 灾难发生后的恢复步骤
+
+以下以 `my-project` 为例，每个步骤分别给出 PowerShell 与 bash 命令，效果一致。若本地磁盘损坏，则先从异地 mirror 获取同一个 `.git` 目录，再执行相同步骤。
+
+### 1. 立即停止后续覆盖操作
+
+暂停计划任务（cron 或任务计划程序），保留 `repos/my-project.git`、`snapshots` 和 `backup.log`。不要运行会回收对象的命令：
+
+```bash
+# 不要执行
+# git gc --prune=now
+# git prune
+```
+
+### 2. 找到一个灾难前的保护 ref
+
+PowerShell：
+
+```powershell
+$Mirror = 'C:\Users\<user>\SafelyClone\repos\my-project.git'
+
+git --git-dir="$Mirror" for-each-ref `
+  --sort=refname `
+  --format='%(refname) -> %(objectname:short)' `
+  refs/backup
+```
+
+bash：
+
+```bash
+MIRROR="$HOME/SafelyClone/repos/my-project.git"
+
+git --git-dir="$MIRROR" for-each-ref \
+  --sort=refname \
+  --format='%(refname) -> %(objectname:short)' \
+  refs/backup
+```
+
+从输出选择灾难发生前最近的一组 `<run-id>`。例如：
+
+```text
+refs/backup/20260808-120000-123/heads/main -> a1b2c3d
+refs/backup/20260808-120000-123/heads/release -> e4f5a6b
+```
+
+先检查目标分支的提交内容（PowerShell 中把 `RUN_ID='...'` 换成 `$RunId = '...'` 即可）：
+
+```bash
+RUN_ID='20260808-120000-123'
+git --git-dir="$MIRROR" fsck --full
+git --git-dir="$MIRROR" log --oneline --decorate -n 30 "refs/backup/$RUN_ID/heads/main"
+```
+
+### 3. 恢复为一个新的工作目录
+
+普通 `git clone` 默认不会取得 `refs/backup/*` 这类自定义 ref，所以要显式 fetch 目标 ref。
+
+PowerShell：
+
+```powershell
+$RecoveryDir = 'D:\Recovery\my-project'
+$RunId = '20260808-120000-123'
+
+New-Item -ItemType Directory -Force $RecoveryDir | Out-Null
+git -C "$RecoveryDir" init
+git -C "$RecoveryDir" fetch "$Mirror" `
+  "refs/backup/$RunId/heads/main:refs/heads/recovered-main"
+git -C "$RecoveryDir" switch recovered-main
+```
+
+bash：
+
+```bash
+RECOVERY_DIR="$HOME/Recovery/my-project"
+RUN_ID='20260808-120000-123'
+
+mkdir -p "$RECOVERY_DIR"
+git -C "$RECOVERY_DIR" init
+git -C "$RECOVERY_DIR" fetch "$MIRROR" \
+  "refs/backup/$RUN_ID/heads/main:refs/heads/recovered-main"
+git -C "$RECOVERY_DIR" switch recovered-main
+```
+
+此时恢复目录就是灾难前 `main` 分支的可编辑工作区。恢复其他分支时，将命令中的 `heads/main` 与 `recovered-main` 改成对应分支名即可。
+
+### 4. 确认后再发布恢复分支
+
+先人工检查代码、测试和提交历史。确认无误后，再推送到新的仓库或在源仓库上创建恢复分支（以下命令在 PowerShell 和 bash 中写法相同，替换为各自的变量即可）：
+
+```bash
+git -C <recovery-dir> remote add recovery-target <new-or-repaired-repository-url>
+git -C <recovery-dir> push -u recovery-target recovered-main
+```
+
+不要在未确认内容前直接强制推送覆盖源仓库。
+
+### 仅剩异地副本时
+
+先完整镜像克隆异地副本（必须使用 `--mirror`，以带回 `refs/backup/*`）：
+
+```bash
+git clone --mirror <offsite_mirror_url> <本地路径>/my-project.git
+```
+
+然后把第 2 步中的 mirror 路径改为该目录，从“第 2 步”继续。
+
+## 恢复能力边界
+
+能恢复的前提：
+
+1. 灾难发生前至少有一次成功备份；
+2. 本地或异地 mirror 仍可读取；
+3. 目标提交仍被 `refs/backup/<run-id>/...` 引用；
+4. 未对这些保护 ref 进行删除，并且未在其失联后执行对象回收。
+
+脚本会在每轮 `fetch` 前固定分支/tag，所以可恢复的粒度是每次备份运行前的状态。若需要更短的恢复点目标（RPO），请提高计划任务运行频率，并监控日志和退出码。
