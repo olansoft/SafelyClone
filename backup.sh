@@ -16,6 +16,7 @@
 #   - optional offsite mirror replication
 #   - log file
 #   - fsck check
+#   - single-instance run lock
 #   - non-zero exit code on any failure
 #
 # 运行: bash backup.sh   (或先 chmod +x backup.sh 再 ./backup.sh)
@@ -196,6 +197,39 @@ save_protected_refs() {
 
     echo "$saved"
 }
+
+# ---------- 运行锁 ----------
+# 防止 cron 重叠或手动并行时多个实例同时操作同一 backup_root。
+# 锁是 backup_root 下的一个目录（mkdir 原子创建），owner 文件记录持有者 PID；
+# 若持有者进程已不存在，视为上次运行中断留下的残留锁，自动清除后接管。
+LOCK_DIR="$BACKUP_ROOT/safelyclone-lock"
+LOCK_OWNER_PID=""
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    read -r LOCK_OWNER_PID _ < "$LOCK_DIR/owner" 2>/dev/null
+    case "$LOCK_OWNER_PID" in
+        ''|*[!0-9]*) LOCK_OWNER_PID="" ;;
+    esac
+    if [ -n "$LOCK_OWNER_PID" ] && kill -0 "$LOCK_OWNER_PID" 2>/dev/null; then
+        log "ERROR 获取运行锁失败：另一实例正在运行（PID ${LOCK_OWNER_PID}），本轮退出"
+        log "========== Backup Finished With Errors =========="
+        exit 1
+    fi
+    log "WARNING 发现残留运行锁（PID ${LOCK_OWNER_PID:-未知} 已退出），自动清除后接管"
+    if ! rm -rf "$LOCK_DIR" 2>/dev/null || ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        log "ERROR 无法重建运行锁目录 $LOCK_DIR"
+        log "========== Backup Finished With Errors =========="
+        exit 1
+    fi
+fi
+
+if ! printf '%s\n' "$$" > "$LOCK_DIR/owner"; then
+    log "ERROR 无法写入运行锁 owner 文件"
+    rm -rf "$LOCK_DIR"
+    log "========== Backup Finished With Errors =========="
+    exit 1
+fi
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null' EXIT
 
 # ---------- 开始 ----------
 log "========== Backup Start =========="

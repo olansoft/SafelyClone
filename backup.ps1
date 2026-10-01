@@ -11,6 +11,7 @@
 #   - optional offsite mirror replication
 #   - log file
 #   - fsck check
+#   - single-instance run lock
 #   - non-zero exit code on any failure
 #
 # 与 backup.sh（Linux / bash）为同一工具的双平台实现，行为需保持一致；
@@ -243,240 +244,330 @@ function Save-ProtectedRefs
     return $SavedCount
 }
 
-Log "========== Backup Start =========="
-
 # ==========================================================
-# 清理旧 snapshots
+# 运行锁
 # ==========================================================
 
-# 与 backup.sh 一致：最后修改时间早于 now - KeepDays 天即到期；
-# 清理失败只记 WARNING，不影响本轮成功与否
-if ($KeepDays -gt 0)
+# 防止计划任务重叠或手动并行时多个实例同时操作同一 backup_root。
+# 锁是 backup_root 下的一个目录（目录创建是原子的），owner 文件记录持有者
+# PID；若持有者进程已不存在，视为上次运行中断留下的残留锁，自动清除后接管。
+$LockDir = Join-Path $BackupRoot "safelyclone-lock"
+$LockAcquired = $false
+
+try
 {
-    $ExpiredSnapshots = $null
-
-    try
+    if (Test-Path $LockDir)
     {
-        $Expire =
-            (Get-Date).AddDays(
-                -$KeepDays
-            )
+        $OwnerPid = 0
+        $OwnerFile = Join-Path $LockDir "owner"
 
-        $ExpiredSnapshots = @(
-            Get-ChildItem `
-            $SnapshotRoot `
-            -Filter "*.txt" |
-            Where-Object {
-                $_.LastWriteTime -lt $Expire
+        if (Test-Path $OwnerFile)
+        {
+            $OwnerText = [System.IO.File]::ReadAllText($OwnerFile)
+            $OwnerFirst = ($OwnerText -split "\s+")[0]
+
+            try
+            {
+                $OwnerPid = [int]$OwnerFirst
             }
-        )
-    }
-    catch
-    {
-        Log "WARNING 清理旧 snapshot 失败: 无法扫描 $SnapshotRoot : $_"
+            catch
+            {
+                $OwnerPid = 0
+            }
+        }
+
+        if ($OwnerPid -gt 0 -and
+            (Get-Process -Id $OwnerPid -ErrorAction SilentlyContinue))
+        {
+            Log "ERROR 获取运行锁失败：另一实例正在运行（PID ${OwnerPid}），本轮退出"
+            Log "========== Backup Finished With Errors =========="
+            exit 1
+        }
+
+        $OwnerPidText = "未知"
+        if ($OwnerPid -gt 0)
+        {
+            $OwnerPidText = "$OwnerPid"
+        }
+
+        Log "WARNING 发现残留运行锁（PID $OwnerPidText 已退出），自动清除后接管"
+
+        Remove-Item `
+            $LockDir `
+            -Recurse `
+            -Force `
+            -ErrorAction Stop
     }
 
-    foreach($ExpiredFile in $ExpiredSnapshots)
-    {
-        Log "删除旧 snapshot: $($ExpiredFile.Name)"
+    New-Item `
+        -ItemType Directory `
+        -Path $LockDir |
+        Out-Null
 
-        try
-        {
-            Remove-Item `
-                $ExpiredFile.FullName `
-                -Force `
-                -ErrorAction Stop
-        }
-        catch
-        {
-            Log "WARNING 清理旧 snapshot 失败: 无法删除 $($ExpiredFile.Name) : $_"
-        }
-    }
+    [System.IO.File]::WriteAllText(
+        (Join-Path $LockDir "owner"),
+        "$PID",
+        $Utf8NoBom
+    )
+
+    $LockAcquired = $true
 }
-
-# ==========================================================
-# 仓库处理
-# ==========================================================
-
-foreach($Repo in $Config.repositories)
+catch
 {
-    $LocationPushed = $false
-
-    try
-    {
-        $Name =
-            ([string]$Repo.name).Trim()
-
-        $Url =
-            ([string]$Repo.url).Trim()
-
-
-        $OffsiteMirrorUrl =
-            ([string]$Repo.offsite_mirror_url).Trim()
-
-        if ([string]::IsNullOrWhiteSpace($Name) -or [string]::IsNullOrWhiteSpace($Url))
-        {
-            throw "仓库配置必须包含非空 name 和 url"
-        }
-
-        if ($GitProxy -ne "")
-        {
-            $RemoteUrl =
-                $GitProxy +
-                $Url
-        }
-        else
-        {
-            $RemoteUrl =
-                $Url
-        }
-
-        $RepoPath =
-            Join-Path `
-            $RepoRoot `
-            "$Name.git"
-
-        $RunId =
-            Get-Date `
-            -Format "yyyyMMdd-HHmmss-fff"
-
-        Log ""
-        Log "========== $Name =========="
-        Log "Remote: $RemoteUrl"
-
-        # ----------------------
-        # 首次 mirror
-        # ----------------------
-
-        if(!(Test-Path $RepoPath))
-        {
-            Log "创建 mirror"
-
-            & git clone `
-                --mirror `
-                $RemoteUrl `
-                $RepoPath
-            Assert-GitSuccess "clone"
-        }
-
-        Push-Location `
-            $RepoPath
-        $LocationPushed = $true
-
-        # ----------------------
-        # 固定本次 fetch 前的所有分支和 tag
-        # ----------------------
-
-        $ProtectedCount = Save-ProtectedRefs $RunId
-        Log "已固定 $ProtectedCount 个分支/tag ref: refs/backup/$RunId"
-
-        # ----------------------
-        # 更新
-        # ----------------------
-
-        Log "fetch 开始"
-
-        & git fetch --all
-        Assert-GitSuccess "fetch"
-
-        Log "fetch 完成"
-
-        # ----------------------
-        # refs snapshot
-        # ----------------------
-
-        $Snapshot =
-            Join-Path `
-            $SnapshotRoot `
-            "$Name-$RunId.txt"
-
-        $CurrentRefs = @(
-            & git show-ref
-        )
-        Assert-GitSuccess "生成 refs snapshot"
-
-        # UTF-8 无 BOM + LF 换行，与 backup.sh 写出的 snapshot 逐字节一致；
-        # 空输出写空文件
-        if ($CurrentRefs.Count -gt 0)
-        {
-            $SnapshotText =
-                ($CurrentRefs -join "`n") + "`n"
-        }
-        else
-        {
-            $SnapshotText = ""
-        }
-
-        [System.IO.File]::WriteAllText(
-            $Snapshot,
-            $SnapshotText,
-            $Utf8NoBom
-        )
-
-        Log "保存 snapshot: $Snapshot"
-
-        # ----------------------
-        # fsck
-        # ----------------------
-
-        Log "运行 git fsck"
-
-        $Fsck = @(
-            & git fsck --full 2>&1
-        )
-        $FsckExitCode = $LASTEXITCODE
-
-        foreach($line in $Fsck)
-        {
-            Log "fsck: $line"
-        }
-
-        if($FsckExitCode -ne 0)
-        {
-            throw "git fsck 异常（Git 退出码: $FsckExitCode）"
-        }
-
-        Log "fsck 正常"
-
-        # ----------------------
-        # 异地 mirror 副本
-        # ----------------------
-
-        if (![string]::IsNullOrWhiteSpace($OffsiteMirrorUrl))
-        {
-            Log "开始推送异地 mirror"
-
-            & git push --mirror $OffsiteMirrorUrl
-            Assert-GitSuccess "推送异地 mirror"
-
-            Log "异地 mirror 推送完成"
-        }
-        else
-        {
-            Log "WARNING 未配置 offsite_mirror_url，已跳过异地副本"
-        }
-
-        Log "$Name 完成"
-    }
-    catch
-    {
-        $script:HadErrors = $true
-        Log "ERROR $Name : $_"
-    }
-    finally
-    {
-        if ($LocationPushed)
-        {
-            Pop-Location
-        }
-    }
-}
-
-if ($script:HadErrors)
-{
+    Log "ERROR 创建或更新运行锁失败: $_"
     Log "========== Backup Finished With Errors =========="
     exit 1
 }
 
-Log "========== Backup Finished =========="
-exit 0
+try
+{
+    Log "========== Backup Start =========="
+
+    # ==========================================================
+    # 清理旧 snapshots
+    # ==========================================================
+
+    # 与 backup.sh 一致：最后修改时间早于 now - KeepDays 天即到期；
+    # 清理失败只记 WARNING，不影响本轮成功与否
+    if ($KeepDays -gt 0)
+    {
+        $ExpiredSnapshots = $null
+
+        try
+        {
+            $Expire =
+                (Get-Date).AddDays(
+                    -$KeepDays
+                )
+
+            $ExpiredSnapshots = @(
+                Get-ChildItem `
+                $SnapshotRoot `
+                -Filter "*.txt" |
+                Where-Object {
+                    $_.LastWriteTime -lt $Expire
+                }
+            )
+        }
+        catch
+        {
+            Log "WARNING 清理旧 snapshot 失败: 无法扫描 $SnapshotRoot : $_"
+        }
+
+        foreach($ExpiredFile in $ExpiredSnapshots)
+        {
+            Log "删除旧 snapshot: $($ExpiredFile.Name)"
+
+            try
+            {
+                Remove-Item `
+                    $ExpiredFile.FullName `
+                    -Force `
+                    -ErrorAction Stop
+            }
+            catch
+            {
+                Log "WARNING 清理旧 snapshot 失败: 无法删除 $($ExpiredFile.Name) : $_"
+            }
+        }
+    }
+
+    # ==========================================================
+    # 仓库处理
+    # ==========================================================
+
+    foreach($Repo in $Config.repositories)
+    {
+        $LocationPushed = $false
+
+        try
+        {
+            $Name =
+                ([string]$Repo.name).Trim()
+
+            $Url =
+                ([string]$Repo.url).Trim()
+
+
+            $OffsiteMirrorUrl =
+                ([string]$Repo.offsite_mirror_url).Trim()
+
+            if ([string]::IsNullOrWhiteSpace($Name) -or
+                [string]::IsNullOrWhiteSpace($Url))
+            {
+                throw "仓库配置必须包含非空 name 和 url"
+            }
+
+            if ($GitProxy -ne "")
+            {
+                $RemoteUrl =
+                    $GitProxy +
+                    $Url
+            }
+            else
+            {
+                $RemoteUrl =
+                    $Url
+            }
+
+            $RepoPath =
+                Join-Path `
+                $RepoRoot `
+                "$Name.git"
+
+            $RunId =
+                Get-Date `
+                -Format "yyyyMMdd-HHmmss-fff"
+
+            Log ""
+            Log "========== $Name =========="
+            Log "Remote: $RemoteUrl"
+
+            # ----------------------
+            # 首次 mirror
+            # ----------------------
+
+            if(!(Test-Path $RepoPath))
+            {
+                Log "创建 mirror"
+
+                & git clone `
+                    --mirror `
+                    $RemoteUrl `
+                    $RepoPath
+                Assert-GitSuccess "clone"
+            }
+
+            Push-Location `
+                $RepoPath
+            $LocationPushed = $true
+
+            # ----------------------
+            # 固定本次 fetch 前的所有分支和 tag
+            # ----------------------
+
+            $ProtectedCount = Save-ProtectedRefs $RunId
+            Log "已固定 $ProtectedCount 个分支/tag ref: refs/backup/$RunId"
+
+            # ----------------------
+            # 更新
+            # ----------------------
+
+            Log "fetch 开始"
+
+            & git fetch --all
+            Assert-GitSuccess "fetch"
+
+            Log "fetch 完成"
+
+            # ----------------------
+            # refs snapshot
+            # ----------------------
+
+            $Snapshot =
+                Join-Path `
+                $SnapshotRoot `
+                "$Name-$RunId.txt"
+
+            $CurrentRefs = @(
+                & git show-ref
+            )
+            Assert-GitSuccess "生成 refs snapshot"
+
+            # UTF-8 无 BOM + LF 换行，与 backup.sh 写出的 snapshot 逐字节一致；
+            # 空输出写空文件
+            if ($CurrentRefs.Count -gt 0)
+            {
+                $SnapshotText =
+                    ($CurrentRefs -join "`n") + "`n"
+            }
+            else
+            {
+                $SnapshotText = ""
+            }
+
+            [System.IO.File]::WriteAllText(
+                $Snapshot,
+                $SnapshotText,
+                $Utf8NoBom
+            )
+
+            Log "保存 snapshot: $Snapshot"
+
+            # ----------------------
+            # fsck
+            # ----------------------
+
+            Log "运行 git fsck"
+
+            $Fsck = @(
+                & git fsck --full 2>&1
+            )
+            $FsckExitCode = $LASTEXITCODE
+
+            foreach($line in $Fsck)
+            {
+                Log "fsck: $line"
+            }
+
+            if($FsckExitCode -ne 0)
+            {
+                throw "git fsck 异常（Git 退出码: $FsckExitCode）"
+            }
+
+            Log "fsck 正常"
+
+            # ----------------------
+            # 异地 mirror 副本
+            # ----------------------
+
+            if (![string]::IsNullOrWhiteSpace($OffsiteMirrorUrl))
+            {
+                Log "开始推送异地 mirror"
+
+                & git push --mirror $OffsiteMirrorUrl
+                Assert-GitSuccess "推送异地 mirror"
+
+                Log "异地 mirror 推送完成"
+            }
+            else
+            {
+                Log "WARNING 未配置 offsite_mirror_url，已跳过异地副本"
+            }
+
+            Log "$Name 完成"
+        }
+        catch
+        {
+            $script:HadErrors = $true
+            Log "ERROR $Name : $_"
+        }
+        finally
+        {
+            if ($LocationPushed)
+            {
+                Pop-Location
+            }
+        }
+    }
+
+    if ($script:HadErrors)
+    {
+        Log "========== Backup Finished With Errors =========="
+        exit 1
+    }
+
+    Log "========== Backup Finished =========="
+    exit 0
+}
+finally
+{
+    if ($LockAcquired)
+    {
+        Remove-Item `
+            $LockDir `
+            -Recurse `
+            -Force `
+            -ErrorAction SilentlyContinue
+    }
+}

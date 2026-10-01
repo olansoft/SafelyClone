@@ -2,6 +2,12 @@
 
 SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `Added / Changed / Fixed / Deprecated / Removed / Security` 分组。版本号遵循语义化版本，发布以 Git 附注 tag 为准。
 
+## [1.1.0] - 2026-10-02
+
+### Added
+
+- 运行锁：同一 `backup_root` 上的第二个实例会立即以退出码 `1` 结束并记 `ERROR`，防止计划任务重叠或手动并行时并发操作同一批 mirror；上次运行中断留下的残留锁按 PID 自动识别并清除。
+
 ## [1.0.0] - 2026-10-02
 
 首个版本。

@@ -45,7 +45,8 @@ sudo yum install git python3
 <backup_root>/
 ├── repos/my-project.git/               # bare mirror，实际 Git 对象与 refs
 ├── snapshots/my-project-<run-id>.txt   # 每轮 fetch 后的 refs 清单
-└── logs/backup.log                     # 运行日志
+├── logs/backup.log                     # 运行日志
+└── safelyclone-lock/                   # 运行锁目录，仅在脚本运行期间存在
 ```
 
 每次运行都会在 mirror 内写入类似下面的保护 ref：
@@ -131,6 +132,10 @@ chmod +x backup.sh
 ```
 
 任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，脚本会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
+
+### 并发保护
+
+脚本启动时会在 `<backup_root>/safelyclone-lock` 创建运行锁；已有实例在运行时，本轮立即记 `ERROR` 并以退出码 `1` 退出，不会并发操作同一批 mirror。上次运行中断留下的残留锁会在下一轮按锁内记录的 PID 自动识别并清除；极端情况下可手动删除该目录。
 
 首次运行只会保存“首次克隆时已经存在”的状态；如果仓库在第一次成功备份前就被清空，脚本无法凭空恢复旧历史。
 
