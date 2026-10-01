@@ -339,7 +339,7 @@ for ((i = 0; i < REPO_COUNT; i++)); do
         [ -n "$line" ] && log "fsck: $line"
     done <<< "$fsck_output"
     if [ "$fsck_code" -ne 0 ]; then
-        log "ERROR $name : git fsck 异常（Git 退出码: $fsck_code）"
+        log "ERROR $name : git fsck 异常（Git 退出码: ${fsck_code}）"
         HAD_ERRORS=1
         continue
     fi
