@@ -1,0 +1,5 @@
+.DS_Store
+Thumbs.db
+
+# 实际配置含真实仓库与账号信息，只有模板 config.example.json 入库
+config.json

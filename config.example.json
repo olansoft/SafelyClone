@@ -1,0 +1,15 @@
+{
+  "backup_root": "~/SafelyClone",
+
+  "git_proxy": "https://your-proxy.example/",
+
+  "snapshot_keep_days": 30,
+
+  "repositories": [
+    {
+      "name": "my-project",
+      "url": "https://github.com/yourname/my-project",
+      "offsite_mirror_url": "ssh://git@backup-host.example/srv/git/my-project.git"
+    }
+  ]
+}

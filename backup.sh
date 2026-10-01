@@ -1,0 +1,323 @@
+#!/usr/bin/env bash
+# ==========================================================
+# Safely Clone — Git 镜像备份（Linux / bash 版）
+#
+# 原脚本: backup.ps1 (PowerShell / Windows)
+# 本版本: backup.sh — 面向 Linux，依赖 bash(>=4.4)、git、python3
+# 与 backup.ps1 保持行为一致；修改任一版本时同步另一版本，开发规范见 AGENTS.md
+#
+# Features:
+#   - mirror backup
+#   - proxy support
+#   - multi repository
+#   - protected refs for every branch and tag before each fetch
+#   - refs snapshots
+#   - snapshot auto cleanup
+#   - optional offsite mirror replication
+#   - log file
+#   - fsck check
+#   - non-zero exit code on any failure
+#
+# 运行: bash backup.sh   (或先 chmod +x backup.sh 再 ./backup.sh)
+# 配置: 同目录下的 config.json
+# ==========================================================
+
+set -uo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_FILE="$SCRIPT_DIR/config.json"
+
+# ---------- 基础依赖检查 ----------
+if ! command -v git >/dev/null 2>&1; then
+    echo "错误: 未找到 git，请先安装 (Debian/Ubuntu: apt install git | RHEL: yum install git)" >&2
+    exit 1
+fi
+
+if ! command -v python3 >/dev/null 2>&1; then
+    echo "错误: 未找到 python3，需要它解析 config.json，请先安装" >&2
+    exit 1
+fi
+
+# ---------- 读取并校验配置 ----------
+if [ ! -f "$CONFIG_FILE" ]; then
+    echo "错误: 未找到配置文件: $CONFIG_FILE" >&2
+    exit 1
+fi
+
+# 用 python3 一次性解析 config.json，字段以 NUL 分隔写入临时文件：
+#   [0] backup_root
+#   [1] git_proxy
+#   [2] snapshot_keep_days
+#   [3] repositories 数量
+#   [4..] 每个仓库依次为 name / url / offsite_mirror_url
+# 注意：不能用 $( ) 命令替换传递 NUL 字节（bash 会丢弃 NUL），必须走文件。
+CONFIG_TMP="$(mktemp "${TMPDIR:-/tmp}/safelyclone-config.XXXXXX")"
+trap 'rm -f "$CONFIG_TMP"' EXIT
+
+python3 - "$CONFIG_FILE" > "$CONFIG_TMP" <<'PY' || exit 1
+import json
+import sys
+
+path = sys.argv[1]
+try:
+    with open(path, encoding="utf-8") as fh:
+        cfg = json.load(fh)
+except Exception as exc:
+    print(f"错误: 解析 config.json 失败: {exc}", file=sys.stderr)
+    sys.exit(1)
+
+backup_root = str(cfg.get("backup_root") or "").strip()
+if not backup_root:
+    print("错误: config.json 缺少 backup_root", file=sys.stderr)
+    sys.exit(1)
+
+repos = cfg.get("repositories")
+if not isinstance(repos, list) or len(repos) == 0:
+    print("错误: config.json 中 repositories 不能为空", file=sys.stderr)
+    sys.exit(1)
+
+# 字符串配置统一去除首尾空白：去除后为空的 git_proxy 视为未配置代理
+git_proxy = str(cfg.get("git_proxy") or "").strip()
+
+# snapshot_keep_days：缺省或 null 为 0；其余必须能解析为整数，非法值直接报错
+raw_keep_days = cfg.get("snapshot_keep_days")
+keep_days = None
+if raw_keep_days is None:
+    keep_days = 0
+elif isinstance(raw_keep_days, int) and not isinstance(raw_keep_days, bool):
+    keep_days = raw_keep_days
+elif isinstance(raw_keep_days, str):
+    try:
+        keep_days = int(raw_keep_days)
+    except ValueError:
+        keep_days = None
+if keep_days is None or not -2**63 <= keep_days < 2**63:
+    print("错误: config.json 中 snapshot_keep_days 不是有效整数", file=sys.stderr)
+    sys.exit(1)
+
+out = [
+    backup_root,
+    git_proxy,
+    str(keep_days),
+    str(len(repos)),
+]
+for repo in repos:
+    out.append(str(repo.get("name") or "").strip())
+    out.append(str(repo.get("url") or "").strip())
+    out.append(str(repo.get("offsite_mirror_url") or "").strip())
+# 末尾补一个 NUL：保证最后一个字段（即使为空字符串）也有终止符，
+# 否则 mapfile 会丢弃它。
+sys.stdout.write("\0".join(out) + "\0")
+PY
+
+mapfile -d '' -t CFG < "$CONFIG_TMP"
+rm -f "$CONFIG_TMP"
+trap - EXIT
+
+BACKUP_ROOT="${CFG[0]}"
+# 支持以 ~ 开头的路径，展开为用户主目录
+BACKUP_ROOT="${BACKUP_ROOT/#\~/$HOME}"
+
+GIT_PROXY="${CFG[1]}"
+# KEEP_DAYS 已由 python 校验为规范整数字符串（缺省为 0）
+KEEP_DAYS="${CFG[2]}"
+
+REPO_COUNT="${CFG[3]}"
+case "$REPO_COUNT" in
+    ''|*[!0-9]*) REPO_COUNT=0 ;;
+esac
+if [ "$REPO_COUNT" -eq 0 ]; then
+    echo "错误: config.json 中 repositories 不能为空" >&2
+    exit 1
+fi
+
+REPO_ROOT="$BACKUP_ROOT/repos"
+SNAPSHOT_ROOT="$BACKUP_ROOT/snapshots"
+LOG_ROOT="$BACKUP_ROOT/logs"
+LOG_FILE="$LOG_ROOT/backup.log"
+
+if ! mkdir -p "$REPO_ROOT" "$SNAPSHOT_ROOT" "$LOG_ROOT"; then
+    echo "错误: 无法创建备份目录 $BACKUP_ROOT" >&2
+    exit 1
+fi
+
+HAD_ERRORS=0
+CURRENT_REPO=""
+
+# ---------- 工具函数 ----------
+
+log() {
+    local msg="$1"
+    echo "$(date +"%Y-%m-%d %H:%M:%S")  $msg" >> "$LOG_FILE"
+}
+
+# 固定本次 fetch 前的所有分支和 tag 到 refs/backup/<run_id>/，
+# 使旧提交在源端被强制改写或删除后仍保持可达。
+save_protected_refs() {
+    local repo_path="$1"
+    local run_id="$2"
+    local saved=0
+    local ref_output
+    local line obj ref tail_ref protected_ref head_object
+
+    ref_output="$(git -C "$repo_path" for-each-ref --format="%(objectname) %(refname)" refs/heads refs/tags)" || {
+        log "ERROR $CURRENT_REPO : 读取当前 refs 失败（Git 退出码: $?）"
+        HAD_ERRORS=1
+        return 1
+    }
+
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        read -r obj ref <<< "$line"
+        if [ -z "$obj" ] || [ -z "$ref" ]; then
+            log "ERROR $CURRENT_REPO : 无法解析 ref: $line"
+            HAD_ERRORS=1
+            return 1
+        fi
+        tail_ref="${ref#refs/}"
+        protected_ref="refs/backup/$run_id/$tail_ref"
+        git -C "$repo_path" update-ref "$protected_ref" "$obj" || {
+            log "ERROR $CURRENT_REPO : 固定 ref $ref 失败（Git 退出码: $?）"
+            HAD_ERRORS=1
+            return 1
+        }
+        saved=$((saved + 1))
+    done <<< "$ref_output"
+
+    if head_object="$(git -C "$repo_path" rev-parse --verify HEAD 2>/dev/null)"; then
+        git -C "$repo_path" update-ref "refs/backup/$run_id/default-head" "$head_object" || {
+            log "ERROR $CURRENT_REPO : 固定默认 HEAD 失败（Git 退出码: $?）"
+            HAD_ERRORS=1
+            return 1
+        }
+    else
+        log "WARNING 当前 mirror 没有可解析的 HEAD"
+    fi
+
+    echo "$saved"
+}
+
+# ---------- 开始 ----------
+log "========== Backup Start =========="
+
+# 清理旧 snapshots
+# 与 backup.ps1 一致：mtime 早于 now - KEEP_DAYS 天即到期；
+# 清理失败只记 WARNING，不影响本轮成功与否
+if [ "$KEEP_DAYS" -gt 0 ]; then
+    EXPIRED_TMP="$(mktemp "${TMPDIR:-/tmp}/safelyclone-expired.XXXXXX")"
+    if find "$SNAPSHOT_ROOT" -maxdepth 1 -type f -name "*.txt" \
+        -mmin "+$((KEEP_DAYS * 1440))" -print0 > "$EXPIRED_TMP" 2>/dev/null; then
+        while IFS= read -r -d '' snap; do
+            log "删除旧 snapshot: $(basename "$snap")"
+            rm_error="$(rm -f "$snap" 2>&1)" || {
+                log "WARNING 清理旧 snapshot 失败: 无法删除 $(basename "$snap"): $rm_error"
+            }
+        done < "$EXPIRED_TMP"
+    else
+        log "WARNING 清理旧 snapshot 失败: 无法扫描 $SNAPSHOT_ROOT"
+    fi
+    rm -f "$EXPIRED_TMP"
+fi
+
+# ---------- 仓库处理 ----------
+for ((i = 0; i < REPO_COUNT; i++)); do
+    name="${CFG[4 + i * 3]}"
+    url="${CFG[5 + i * 3]}"
+    offsite="${CFG[6 + i * 3]}"
+
+    if [ -z "$name" ] || [ -z "$url" ]; then
+        log "ERROR 仓库配置必须包含非空 name 和 url"
+        HAD_ERRORS=1
+        continue
+    fi
+
+    if [ -n "$GIT_PROXY" ]; then
+        remote_url="${GIT_PROXY}${url}"
+    else
+        remote_url="$url"
+    fi
+
+    repo_path="$REPO_ROOT/$name.git"
+    run_id="$(date +%Y%m%d-%H%M%S-%3N)"
+
+    log ""
+    log "========== $name =========="
+    log "Remote: $remote_url"
+
+    # 首次 mirror
+    if [ ! -d "$repo_path" ]; then
+        log "创建 mirror"
+        git clone --mirror "$remote_url" "$repo_path" || {
+            log "ERROR $name : clone 失败（Git 退出码: $?）"
+            HAD_ERRORS=1
+            continue
+        }
+    fi
+
+    CURRENT_REPO="$name"
+
+    # 固定本次 fetch 前的所有分支和 tag
+    # save_protected_refs 经命令替换在子壳中运行，其内部对 HAD_ERRORS 的修改不会
+    # 传回本 shell，必须在这里依据退出码补记失败，否则整轮可能以 0 退出
+    if ! protected_count="$(save_protected_refs "$repo_path" "$run_id")"; then
+        HAD_ERRORS=1
+        continue
+    fi
+    log "已固定 $protected_count 个分支/tag ref: refs/backup/$run_id"
+
+    # 更新
+    log "fetch 开始"
+    git -C "$repo_path" fetch --all || {
+        log "ERROR $name : fetch 失败（Git 退出码: $?）"
+        HAD_ERRORS=1
+        continue
+    }
+    log "fetch 完成"
+
+    # refs snapshot
+    snapshot="$SNAPSHOT_ROOT/$name-$run_id.txt"
+    git -C "$repo_path" show-ref > "$snapshot" || {
+        log "ERROR $name : 生成 refs snapshot 失败（Git 退出码: $?）"
+        HAD_ERRORS=1
+        continue
+    }
+    log "保存 snapshot: $snapshot"
+
+    # fsck
+    log "运行 git fsck"
+    fsck_code=0
+    fsck_output="$(git -C "$repo_path" fsck --full 2>&1)" || fsck_code=$?
+    while IFS= read -r line; do
+        [ -n "$line" ] && log "fsck: $line"
+    done <<< "$fsck_output"
+    if [ "$fsck_code" -ne 0 ]; then
+        log "ERROR $name : git fsck 异常（Git 退出码: $fsck_code）"
+        HAD_ERRORS=1
+        continue
+    fi
+    log "fsck 正常"
+
+    # 异地 mirror 副本
+    if [ -n "$offsite" ]; then
+        log "开始推送异地 mirror"
+        git -C "$repo_path" push --mirror "$offsite" || {
+            log "ERROR $name : 推送异地 mirror 失败（Git 退出码: $?）"
+            HAD_ERRORS=1
+            continue
+        }
+        log "异地 mirror 推送完成"
+    else
+        log "WARNING 未配置 offsite_mirror_url，已跳过异地副本"
+    fi
+
+    log "$name 完成"
+done
+
+# ---------- 汇总 ----------
+if [ "$HAD_ERRORS" -ne 0 ]; then
+    log "========== Backup Finished With Errors =========="
+    exit 1
+fi
+
+log "========== Backup Finished =========="
+exit 0
