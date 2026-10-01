@@ -120,6 +120,34 @@ try
         throw "config.json 中 snapshot_keep_days 不是有效整数: $KeepDaysValue"
     }
 
+    # ref_drop_alert_ratio：refs 数量骤减告警阈值（百分比）。
+    # 缺省或 null 为 0（关闭）；必须是 0-100 的整数，非法值启动时报错
+    $RefDropRatioValue =
+        $Config.ref_drop_alert_ratio
+
+    if ($null -eq $RefDropRatioValue)
+    {
+        $RefDropRatio = 0
+    }
+    elseif (
+        $RefDropRatioValue -is [int] -or
+        $RefDropRatioValue -is [long] -or
+        ($RefDropRatioValue -is [string] -and
+         $RefDropRatioValue -match '^\s*[+-]?[0-9]+\s*$')
+    )
+    {
+        $RefDropRatio = [long]$RefDropRatioValue
+
+        if ($RefDropRatio -lt 0 -or $RefDropRatio -gt 100)
+        {
+            throw "config.json 中 ref_drop_alert_ratio 必须是 0-100 的整数: $RefDropRatioValue"
+        }
+    }
+    else
+    {
+        throw "config.json 中 ref_drop_alert_ratio 必须是 0-100 的整数: $RefDropRatioValue"
+    }
+
     $RepoRoot =
         Join-Path `
         $BackupRoot `
@@ -515,17 +543,124 @@ try
 
             Log "fetch 完成"
 
-            # 源仓库的 fetch 已结束，立即清除代理重写环境变量，
+            # ----------------------
+            # 源仓库状态探测（refs 骤减/清空检测）
+            # ----------------------
+
+            # fetch 不传播上游的删除，本地 mirror 的 refs 只增不减，无法反映上游
+            # 被清空或批量删除；因此每轮用 ls-remote 直接探测源仓库，与上一轮
+            # 状态比较。状态文件放在 mirror 目录内（不受 snapshot 清理影响），
+            # UTF-8 无 BOM + LF。仍处于代理重写环境变量作用范围内。
+            $UpstreamRefsFile =
+                Join-Path `
+                $RepoPath `
+                "safelyclone-upstream-refs.txt"
+
+            $UpstreamCount = -1
+
+            $UpstreamRaw = & git ls-remote $Url 2>$null
+            $UpstreamLsRemoteExit = $LASTEXITCODE
+
+            if ($UpstreamLsRemoteExit -eq 0)
+            {
+                $UpstreamRefs = @($UpstreamRaw)
+                $UpstreamCount = $UpstreamRefs.Count
+            }
+            else
+            {
+                Log "WARNING ${Name} : 无法读取源仓库 refs（ls-remote 失败），本轮跳过骤减检查"
+            }
+
+            $UpstreamBaselineCount = 0
+            if (Test-Path $UpstreamRefsFile)
+            {
+                $UpstreamBaselineCount = @(
+                    [System.IO.File]::ReadAllLines($UpstreamRefsFile) |
+                    Where-Object { $_ -match '\S' }
+                ).Count
+            }
+
+            # 源仓库被清空：上一轮还有 refs，本轮为 0。跳过该仓库的后续步骤，
+            # 避免把"空"同步出去；恢复靠已有的 refs/backup 保护 ref。
+            if ($UpstreamCount -eq 0 -and $UpstreamBaselineCount -gt 0)
+            {
+                Log "ERROR ${Name} : 源仓库 refs 数量骤减（上一轮 $UpstreamBaselineCount 个，本轮 0 个），源仓库可能已被清空；跳过 snapshot、fsck 与异地推送"
+                $script:HadErrors = $true
+                [System.IO.File]::WriteAllText($UpstreamRefsFile, "", $Utf8NoBom)
+
+                Clear-GitProxyEnv
+                continue
+            }
+
+            # refs 数量骤减检查：本轮源仓库 refs 数量低于上一轮的
+            # ref_drop_alert_ratio%（向上取整）时告警。记 ERROR 并计入退出码，
+            # 但继续 snapshot/fsck/异地推送，让备份记录现实。
+            if ($RefDropRatio -gt 0 -and
+                $UpstreamBaselineCount -gt 0 -and
+                $UpstreamCount -ge 0)
+            {
+                $MinRefCount = [long][math]::Ceiling(
+                    $UpstreamBaselineCount * $RefDropRatio / 100
+                )
+
+                if ($UpstreamCount -lt $MinRefCount)
+                {
+                    $PrevRefNames = @(
+                        [System.IO.File]::ReadAllLines($UpstreamRefsFile) |
+                        ForEach-Object { ($_ -split "\s+", 2)[1] } |
+                        Where-Object { $_ } |
+                        Sort-Object -Unique
+                    )
+
+                    $CurrRefNames = @(
+                        $UpstreamRefs |
+                        ForEach-Object { ($_ -split "\s+", 2)[1] } |
+                        Where-Object { $_ } |
+                        Sort-Object -Unique
+                    )
+
+                    $DeletedRefs = @(
+                        $PrevRefNames |
+                        Where-Object { $CurrRefNames -notcontains $_ } |
+                        Select-Object -First 5
+                    )
+
+                    $DeletedPreview = $DeletedRefs -join " "
+                    Log "ERROR ${Name} : 源仓库 refs 数量骤减（上一轮 $UpstreamBaselineCount 个，本轮 $UpstreamCount 个，低于告警下限 $MinRefCount）；可能发生了批量删除或强制改写。消失的 ref: $DeletedPreview"
+                    $script:HadErrors = $true
+                }
+            }
+
+            # 记录本轮源仓库状态（ls-remote 失败时保留旧文件不动）
+            if ($UpstreamCount -ge 0)
+            {
+                if ($UpstreamRefs.Count -gt 0)
+                {
+                    $UpstreamText = ($UpstreamRefs -join "`n") + "`n"
+                }
+                else
+                {
+                    $UpstreamText = ""
+                }
+
+                [System.IO.File]::WriteAllText(
+                    $UpstreamRefsFile,
+                    $UpstreamText,
+                    $Utf8NoBom
+                )
+            }
+
+            # 源仓库的探测已结束，清除代理重写环境变量，
             # 避免影响后续对异地端的 ls-remote / push
             Clear-GitProxyEnv
 
             # ----------------------
-            # 空源仓库
+            # 空 mirror 检查
             # ----------------------
 
-            # fetch 后本地 mirror 仍没有任何分支和 tag，说明源仓库从未有可备份的
-            # 内容（仓库本就为空，或首次备份前已被清空）。跳过后续步骤并记
-            # WARNING，不算失败。
+            # 本地 mirror 没有任何分支和 tag 且源仓库也没有 refs，说明仓库从未有
+            # 可备份的内容（仓库本就为空，或首次备份前已被清空）。跳过后续步骤
+            # 并记 WARNING，不算失败。
             $LocalRefLines = & git for-each-ref `
                 --format="%(refname)" `
                 refs/heads `
@@ -679,6 +814,9 @@ try
             {
                 Pop-Location
             }
+
+            # 兜底恢复：clone/fetch 中途抛异常时确保代理环境变量被清除
+            Clear-GitProxyEnv
         }
     }
 
