@@ -5,6 +5,8 @@
 
   "snapshot_keep_days": 30,
 
+  "ref_drop_alert_ratio": 80,
+
   "repositories": [
     {
       "name": "my-project",

@@ -45,7 +45,8 @@ sudo yum install git python3
 <backup_root>/
 ├── repos/my-project.git/               # bare mirror，实际 Git 对象与 refs
 ├── snapshots/my-project-<run-id>.txt   # 每轮 fetch 后的 refs 清单
-└── logs/backup.log                     # 运行日志
+├── logs/backup.log                     # 运行日志
+└── safelyclone-lock/                   # 运行锁目录，仅在脚本运行期间存在
 ```
 
 每次运行都会在 mirror 内写入类似下面的保护 ref：
@@ -88,8 +89,9 @@ copy config.example.json config.json      # Windows
 字段说明：
 
 - `backup_root`：本地备份根目录；应位于可靠磁盘，而非唯一的数据副本。两个平台都支持以 `~/` 开头（自动展开为用户主目录），也接受绝对路径或相对路径（相对路径按启动脚本时的工作目录解析）。
-- `git_proxy`：可选。非空时直接拼在源仓库 URL 前，适用于 URL 代理形式（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理）；首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。
+- `git_proxy`：可选。非空时，clone 和 fetch 会通过 `url.<git_proxy><url>.insteadOf=<url>` 临时重写访问地址（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理），mirror 的 origin 始终保存原始源 URL，修改代理不会改动 origin。首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。
 - `snapshot_keep_days`：refs 文本快照保留天数。缺省或 `null` 视为 `0`；必须是整数（接受整数字符串如 `"30"`），其他值会在启动时直接报错并以退出码 `1` 结束。设为 `0` 或负数表示不自动清理。
+- `ref_drop_alert_ratio`：refs 数量骤减告警阈值（百分比，`0`–`100`）。缺省或 `null` 视为 `0`（关闭）。非 0 时，脚本每轮用 `git ls-remote` 探测源仓库的 refs 总数，与上一轮记录（保存在 mirror 内的 `safelyclone-upstream-refs.txt`）比较：低于上一轮数量的该百分比（向上取整）就记 `ERROR` 并使整轮退出码为 `1`（备份本身继续执行），日志会列出消失的 ref；上一轮非零而本轮归零按“源仓库可能已被清空”处理，记 `ERROR` 并跳过该仓库的后续步骤。建议 `80`。
 - `offsite_mirror_url`：当前仓库的异地 bare Git 仓库地址。空字符串表示不启用异地复制。每个仓库都必须使用独立的目标地址。
 - `repositories`：需备份的仓库列表。`name` 用于本地目录名，`url` 是源仓库地址。
 
@@ -102,6 +104,8 @@ git push --mirror <offsite_mirror_url>
 ```
 
 因此目标必须是**专用于该一个源仓库的可写 bare Git 仓库**，例如另一台主机、NAS、独立的 Git 服务或单独的私有镜像仓库。`--mirror` 会让异地端 refs 与本地 mirror 对齐，可能删除异地端额外创建的 refs；不要让多人在这个目标仓库上开发，也不要多个源仓库共用同一个目标。
+
+推送前脚本会检查异地端：本轮新 clone 出来的 mirror（例如本地备份被误删后重建）不会执行异地推送，因为那会把异地端已积累的 `refs/backup/*` 等灾难前数据对齐删除。此时日志记 `ERROR`，正确做法是先按“恢复步骤”从异地 mirror 恢复本地；确要重新开始，先清空异地仓库。异地端不可达时同样记 `ERROR` 并跳过推送。
 
 推荐用 SSH 地址和 SSH key/凭据管理器认证。不要把访问令牌写进 `config.json`。
 
@@ -131,6 +135,12 @@ chmod +x backup.sh
 ```
 
 任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，脚本会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
+
+源仓库为空（没有任何分支和 tag）时，该仓库记 `WARNING` 并跳过 snapshot、`git fsck` 与异地推送，不影响整轮退出码。这类仓库没有可备份的内容；若它是“首次备份前已被清空”造成的，脚本无法凭空恢复旧历史。若上一轮源仓库仍有 refs 而本轮被清空，则按 refs 骤减记 `ERROR`（见 `ref_drop_alert_ratio`）。
+
+### 并发保护
+
+脚本启动时会在 `<backup_root>/safelyclone-lock` 创建运行锁；已有实例在运行时，本轮立即记 `ERROR` 并以退出码 `1` 退出，不会并发操作同一批 mirror。上次运行中断留下的残留锁会在下一轮按锁内记录的 PID 自动识别并清除；极端情况下可手动删除该目录。
 
 首次运行只会保存“首次克隆时已经存在”的状态；如果仓库在第一次成功备份前就被清空，脚本无法凭空恢复旧历史。
 

@@ -2,6 +2,19 @@
 
 SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `Added / Changed / Fixed / Deprecated / Removed / Security` 分组。版本号遵循语义化版本，发布以 Git 附注 tag 为准。
 
+## [1.1.0] - 2026-10-02
+
+### Added
+
+- 运行锁：同一 `backup_root` 上的第二个实例会立即以退出码 `1` 结束并记 `ERROR`，防止计划任务重叠或手动并行时并发操作同一批 mirror；上次运行中断留下的残留锁按 PID 自动识别并清除。
+- 异地推送护栏：`git push --mirror` 会把异地端 refs 对齐成本地状态。若本地 mirror 是本轮新 clone 的（例如本地备份被误删后重建），而异地端仍有数据，脚本拒绝推送并记 `ERROR`，防止异地端的 `refs/backup/*` 灾难前数据被删光；异地端不可达时也记 `ERROR` 并跳过推送。
+- refs 数量骤减告警：新增配置 `ref_drop_alert_ratio`（0–100 百分比，缺省 `0` 关闭）。脚本每轮用 `git ls-remote` 探测源仓库 refs 总数并与上一轮记录比较，低于该百分比（向上取整）时记 `ERROR` 并使整轮退出码为 `1`，备份继续执行，日志列出消失的 ref；上一轮非零而本轮归零同样告警并跳过该仓库的后续步骤。用于尽早发现上游被清空或批量删除。
+
+### Changed
+
+- 源仓库没有任何分支和 tag 时不再记 `ERROR` 使整轮失败（此前 `git show-ref` 对空仓库返回非零退出码），改为记 `WARNING` 并跳过该仓库的 snapshot、`git fsck` 与异地推送。
+- `git_proxy` 不再把代理拼进 URL，改为 clone/fetch 时经 `url.…insteadOf` 临时重写：mirror 的 origin 从此始终保存原始源 URL，修改代理配置不需要改动 origin；旧版本拼接生成的 origin 无需迁移，行为不变。
+
 ## [1.0.0] - 2026-10-02
 
 首个版本。

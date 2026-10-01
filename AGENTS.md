@@ -23,11 +23,22 @@
 
 - 所有字符串配置（`backup_root`、`git_proxy`、`name`、`url`、`offsite_mirror_url`）先去除首尾空白再使用；strip 后为空的 `git_proxy` 视为未配置代理，为空的 `offsite_mirror_url` 视为不启用异地复制。
 - `snapshot_keep_days`：缺省或 `null` 视为 `0`（不清理）；其余必须可解析为整数（接受整数字符串），非法值在配置加载阶段报错并以退出码 `1` 结束，不开始备份任何仓库。
+- `ref_drop_alert_ratio`：refs 骤减告警阈值（百分比）。缺省或 `null` 视为 `0`（关闭）；必须是 0-100 的整数（接受整数字符串），非法值启动时报错并以退出码 `1` 结束。
+- 运行锁：`<backup_root>/safelyclone-lock` 目录（mkdir 原子创建）+ owner 文件记录 PID。持有者进程存活 → 新实例记 `ERROR` 并以退出码 `1` 退出（日志仍写 `Backup Finished With Errors`）；持有者已退出视为残留锁，记 `WARNING` 后清除接管；owner 内容非法视为未知 PID，同样接管。
+- 空源仓库：本地 mirror 无 heads/tags 时记 `WARNING` 并跳过该仓库的 snapshot、fsck、异地推送，不影响整轮退出码。
+- 异地推送护栏：推送前 `git ls-remote` 异地端。读取失败 → 记 `ERROR` 拒绝推送；异地端存在本地 mirror 缺少的 `refs/backup/<run-id>` 轮次（说明本地是重建的）→ 记 `ERROR` 拒绝推送并提示从异地恢复。
+- `git_proxy`：不拼接 URL。clone 与 fetch 时经 `GIT_CONFIG_COUNT/GIT_CONFIG_KEY_0/GIT_CONFIG_VALUE_0` 环境变量注入 `url.<代理><源URL>.insteadOf=<源URL>`，mirror 的 origin 始终保存原始源 URL。bash 用命令行内联前缀（无泄漏），PS 用 Set/Clear-GitProxyEnv 助手并在 fetch/探测后与 finally 中各清除一次；代理重写只作用于源仓库访问，异地端 ls-remote/push 不经代理。
+- 源仓库状态文件：每个 mirror 内 `safelyclone-upstream-refs.txt`（UTF-8 无 BOM + LF）保存上一轮 `git ls-remote` 输出，每轮更新；ls-remote 失败时保留旧文件并跳过骤减检查。用于 refs 骤减/清空检测（本地 refs 只增不减，不能反映上游删除）。
+- refs 骤减：本轮源仓库 refs 数 < 上一轮 × `ref_drop_alert_ratio`%（向上取整）→ 记 `ERROR`（含消失的 ref 列表）并计入退出码，但继续 snapshot/fsck/异地推送；上一轮非零而本轮为 0 → 记 `ERROR` 并跳过该仓库后续步骤。
 - 旧 snapshot 清理失败（扫描目录或删除文件）只记 `WARNING`，不影响本轮退出码。
 - snapshot 到期判定：mtime 早于 `now - snapshot_keep_days` 天即删除（bash 用 `find -mmin` 分钟精度实现，PS 用 `AddDays`）。
 - 备份产物（快照、日志）统一 UTF-8 无 BOM + LF，两平台逐字节一致。PS 写文件用 .NET `WriteAllText`/`AppendAllText` + `UTF8Encoding($false)`（PS 5 没有 `utf8NoBOM`），因此 `backup_root` 必须在启动时解析为绝对物理路径；控制台解码固定为 UTF-8。
 - 任一仓库失败 → 记 `ERROR`、继续处理其余仓库、整轮退出码 `1`。注意 bash 中经命令替换调用的函数内部修改 `HAD_ERRORS` 无效（子壳），必须在调用处依据退出码补记失败。
 - 日志固定文案 `========== Backup Start/Finished ==========` 是成功判定依据，勿改动。
+
+## bash 陷阱：变量后紧跟全角标点必须用 `${var}`
+
+bash 会把变量名后紧跟的全角标点（如 `）`）并入变量名，`set -u` 下触发 unbound variable 并直接退出（退出码 1，且往往发生在写日志语句处，破坏错误处理路径）。v1.0 的 fsck 错误日志就潜伏过此缺陷。规则：日志/字符串中所有 `$var` 一律写成 `${var}`，尤其在中文标点相邻时。PowerShell 不受影响（全角标点终止变量名），但统一加花括号无害。
 
 ## 命名
 
@@ -60,3 +71,12 @@
 - `backup.sh` 需要 bash ≥ 4.4 才能运行（macOS 自带 3.2 不支持 `mapfile -d ''`，用 `/opt/homebrew/bin/bash`）；改完先 `bash -n` 再端到端测试。
 - 端到端测试方法：在 /tmp 建本地 bare 仓库，`config.json` 用 `file://` URL 指向它，断言退出码、`refs/backup/*` 保护 ref、强制改写源历史后旧提交仍可达、快照清理失败只记 WARNING、单仓库失败不阻断其他仓库等。
 - 本机（macOS）没有 PowerShell：`backup.ps1` 的改动只能静态核对，交付时需提醒用户在 Windows 上冒烟测试。
+
+## 开发计划（用户已排期，尚未实现）
+
+按用户决定暂缓的改进项；实现前先与用户确认方案：
+
+1. **remote set-url 对齐**：mirror 的 origin 在 clone 时固化，仓库迁移/改名后 config 中的 `url` 变化不会生效（GitHub 改名有重定向，暂可容忍）。计划：每轮 fetch 前按 config 校准 `git remote set-url origin <url>`，与骤减检查的状态文件配合防误判。
+2. **offsite 目标类型校验**：托管 Git 服务（GitHub/Gitee 等）可能拒收 `refs/backup/*` 自定义 ref 或 `refs/pull/*`，push --mirror 报错只记日志。计划：识别托管地址并给出配置建议，或改用 refspec 白名单推送。
+3. **PowerShell 5.1 的 stderr 问题**：`git fsck --full 2>&1` 在 `$ErrorActionPreference = "Stop"` 下，git 写 stderr（notice、dangling 提示）会包装成 ErrorRecord 触发 terminating error，导致正常仓库被误记 ERROR。待 Windows 冒烟测试确认后修复（方案：`2>&1` 改为经 cmd 重定向或临时 `$ErrorActionPreference = "Continue"`）。
+4. **失败通知与监控机制**：基于现有信号（退出码、`ERROR/WARNING` 日志行、`Backup Finished` 文案）对接外部通知；方案需用户确认后实施。

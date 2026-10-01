@@ -16,6 +16,7 @@
 #   - optional offsite mirror replication
 #   - log file
 #   - fsck check
+#   - single-instance run lock
 #   - non-zero exit code on any failure
 #
 # 运行: bash backup.sh   (或先 chmod +x backup.sh 再 ./backup.sh)
@@ -95,6 +96,23 @@ if keep_days is None or not -2**63 <= keep_days < 2**63:
     print("错误: config.json 中 snapshot_keep_days 不是有效整数", file=sys.stderr)
     sys.exit(1)
 
+# ref_drop_alert_ratio：refs 数量骤减告警阈值（百分比）。缺省或 null 为 0（关闭）；
+# 必须是 0-100 的整数，非法值直接报错
+raw_ratio = cfg.get("ref_drop_alert_ratio")
+ratio = None
+if raw_ratio is None:
+    ratio = 0
+elif isinstance(raw_ratio, int) and not isinstance(raw_ratio, bool):
+    ratio = raw_ratio
+elif isinstance(raw_ratio, str):
+    try:
+        ratio = int(raw_ratio)
+    except ValueError:
+        ratio = None
+if ratio is None or not 0 <= ratio <= 100:
+    print("错误: config.json 中 ref_drop_alert_ratio 必须是 0-100 的整数", file=sys.stderr)
+    sys.exit(1)
+
 out = [
     backup_root,
     git_proxy,
@@ -105,6 +123,8 @@ for repo in repos:
     out.append(str(repo.get("name") or "").strip())
     out.append(str(repo.get("url") or "").strip())
     out.append(str(repo.get("offsite_mirror_url") or "").strip())
+# 阈值放在最后一个字段（紧跟 repos 之后），避免改变既有字段的下标
+out.append(str(ratio))
 # 末尾补一个 NUL：保证最后一个字段（即使为空字符串）也有终止符，
 # 否则 mapfile 会丢弃它。
 sys.stdout.write("\0".join(out) + "\0")
@@ -130,6 +150,12 @@ if [ "$REPO_COUNT" -eq 0 ]; then
     echo "错误: config.json 中 repositories 不能为空" >&2
     exit 1
 fi
+
+# 阈值字段位于 repos 之后（末位）
+REF_DROP_RATIO="${CFG[4 + REPO_COUNT * 3]}"
+case "$REF_DROP_RATIO" in
+    ''|*[!0-9]*) REF_DROP_RATIO=0 ;;
+esac
 
 REPO_ROOT="$BACKUP_ROOT/repos"
 SNAPSHOT_ROOT="$BACKUP_ROOT/snapshots"
@@ -197,6 +223,39 @@ save_protected_refs() {
     echo "$saved"
 }
 
+# ---------- 运行锁 ----------
+# 防止 cron 重叠或手动并行时多个实例同时操作同一 backup_root。
+# 锁是 backup_root 下的一个目录（mkdir 原子创建），owner 文件记录持有者 PID；
+# 若持有者进程已不存在，视为上次运行中断留下的残留锁，自动清除后接管。
+LOCK_DIR="$BACKUP_ROOT/safelyclone-lock"
+LOCK_OWNER_PID=""
+
+if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    read -r LOCK_OWNER_PID _ < "$LOCK_DIR/owner" 2>/dev/null
+    case "$LOCK_OWNER_PID" in
+        ''|*[!0-9]*) LOCK_OWNER_PID="" ;;
+    esac
+    if [ -n "$LOCK_OWNER_PID" ] && kill -0 "$LOCK_OWNER_PID" 2>/dev/null; then
+        log "ERROR 获取运行锁失败：另一实例正在运行（PID ${LOCK_OWNER_PID}），本轮退出"
+        log "========== Backup Finished With Errors =========="
+        exit 1
+    fi
+    log "WARNING 发现残留运行锁（PID ${LOCK_OWNER_PID:-未知} 已退出），自动清除后接管"
+    if ! rm -rf "$LOCK_DIR" 2>/dev/null || ! mkdir "$LOCK_DIR" 2>/dev/null; then
+        log "ERROR 无法重建运行锁目录 $LOCK_DIR"
+        log "========== Backup Finished With Errors =========="
+        exit 1
+    fi
+fi
+
+if ! printf '%s\n' "$$" > "$LOCK_DIR/owner"; then
+    log "ERROR 无法写入运行锁 owner 文件"
+    rm -rf "$LOCK_DIR"
+    log "========== Backup Finished With Errors =========="
+    exit 1
+fi
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null' EXIT
+
 # ---------- 开始 ----------
 log "========== Backup Start =========="
 
@@ -231,10 +290,16 @@ for ((i = 0; i < REPO_COUNT; i++)); do
         continue
     fi
 
+    # 代理不拼接进 URL，而是在 clone/fetch 时用 url.<代理><源URL>.insteadOf=<源URL>
+    # 临时重写：mirror 的 origin 始终保存原始源 URL，修改代理不会碰 origin 信息。
+    # 经环境变量传配置（GIT_CONFIG_*），避免 URL 含 "=" 时命令行 -c 解析出错。
+    clone_env=()
     if [ -n "$GIT_PROXY" ]; then
-        remote_url="${GIT_PROXY}${url}"
-    else
-        remote_url="$url"
+        clone_env=(
+            GIT_CONFIG_COUNT=1
+            "GIT_CONFIG_KEY_0=url.${GIT_PROXY}${url}.insteadOf"
+            "GIT_CONFIG_VALUE_0=$url"
+        )
     fi
 
     repo_path="$REPO_ROOT/$name.git"
@@ -242,12 +307,15 @@ for ((i = 0; i < REPO_COUNT; i++)); do
 
     log ""
     log "========== $name =========="
-    log "Remote: $remote_url"
+    log "Remote: $url"
+    if [ -n "$GIT_PROXY" ]; then
+        log "Proxy: ${GIT_PROXY}（经 insteadOf 临时重写，origin 保持原始 URL）"
+    fi
 
     # 首次 mirror
     if [ ! -d "$repo_path" ]; then
         log "创建 mirror"
-        git clone --mirror "$remote_url" "$repo_path" || {
+        env "${clone_env[@]}" git clone --mirror "$url" "$repo_path" || {
             log "ERROR $name : clone 失败（Git 退出码: $?）"
             HAD_ERRORS=1
             continue
@@ -267,12 +335,72 @@ for ((i = 0; i < REPO_COUNT; i++)); do
 
     # 更新
     log "fetch 开始"
-    git -C "$repo_path" fetch --all || {
+    env "${clone_env[@]}" git -C "$repo_path" fetch --all || {
         log "ERROR $name : fetch 失败（Git 退出码: $?）"
         HAD_ERRORS=1
         continue
     }
     log "fetch 完成"
+
+    # ---------- 源仓库状态探测（refs 骤减/清空检测） ----------
+    # fetch 不传播上游的删除，本地 mirror 的 refs 只增不减，无法反映上游被
+    # 清空或批量删除；因此每轮用 ls-remote 直接探测源仓库，与上一轮状态比较。
+    # 状态文件放在 mirror 目录内（不受 snapshot 清理影响），UTF-8 + LF。
+    upstream_refs_file="$repo_path/safelyclone-upstream-refs.txt"
+    upstream_count=-1
+    if upstream_refs="$(env "${clone_env[@]}" git ls-remote "$url" 2>/dev/null)"; then
+        upstream_count="$(awk 'NF {c++} END {print c+0}' <<<"$upstream_refs")"
+    else
+        log "WARNING $name : 无法读取源仓库 refs（ls-remote 失败），本轮跳过骤减检查"
+    fi
+
+    upstream_baseline_count=0
+    if [ -f "$upstream_refs_file" ]; then
+        upstream_baseline_count="$(awk 'NF {c++} END {print c+0}' < "$upstream_refs_file")"
+    fi
+
+    # 源仓库被清空：上一轮还有 refs，本轮为 0。跳过该仓库的后续步骤，
+    # 避免把"空"同步出去；恢复靠已有的 refs/backup 保护 ref。
+    if [ "$upstream_count" -eq 0 ] && [ "$upstream_baseline_count" -gt 0 ]; then
+        log "ERROR $name : 源仓库 refs 数量骤减（上一轮 $upstream_baseline_count 个，本轮 0 个），源仓库可能已被清空；跳过 snapshot、fsck 与异地推送"
+        HAD_ERRORS=1
+        printf '' > "$upstream_refs_file"
+        continue
+    fi
+
+    # refs 数量骤减检查：本轮源仓库 refs 数量低于上一轮的
+    # ref_drop_alert_ratio%（向上取整）时告警。记 ERROR 并计入退出码，
+    # 但继续 snapshot/fsck/异地推送，让备份记录现实。
+    if [ "$REF_DROP_RATIO" -gt 0 ] && [ "$upstream_baseline_count" -gt 0 ] && [ "$upstream_count" -ge 0 ]; then
+        min_ref_count=$(((upstream_baseline_count * REF_DROP_RATIO + 99) / 100))
+        if [ "$upstream_count" -lt "$min_ref_count" ]; then
+            deleted_refs="$(comm -23 \
+                <(awk 'NF>=2 {print $2}' "$upstream_refs_file" | sort -u) \
+                <(awk 'NF>=2 {print $2}' <<<"$upstream_refs" | sort -u) \
+                | head -5 | tr '\n' ' ')"
+            log "ERROR $name : 源仓库 refs 数量骤减（上一轮 $upstream_baseline_count 个，本轮 $upstream_count 个，低于告警下限 ${min_ref_count}）；可能发生了批量删除或强制改写。消失的 ref: $deleted_refs"
+            HAD_ERRORS=1
+        fi
+    fi
+
+    # 记录本轮源仓库状态（ls-remote 失败时保留旧文件不动）
+    if [ "$upstream_count" -ge 0 ]; then
+        printf '%s\n' "$upstream_refs" > "$upstream_refs_file"
+    fi
+
+    # 空源仓库：本地 mirror 没有任何分支和 tag 且源仓库也没有 refs，说明仓库
+    # 从未有可备份的内容（仓库本就为空，或首次备份前已被清空）。跳过后续
+    # 步骤并记 WARNING，不算失败。
+    if ! local_ref_list="$(git -C "$repo_path" for-each-ref --format='%(refname)' refs/heads refs/tags)"; then
+        log "ERROR $name : 读取本地 refs 失败（Git 退出码: $?）"
+        HAD_ERRORS=1
+        continue
+    fi
+    local_ref_count="$(awk 'NF {c++} END {print c+0}' <<<"$local_ref_list")"
+    if [ "$local_ref_count" -eq 0 ]; then
+        log "WARNING $name : 源仓库没有任何分支和 tag，跳过 snapshot、fsck 与异地推送"
+        continue
+    fi
 
     # refs snapshot
     snapshot="$SNAPSHOT_ROOT/$name-$run_id.txt"
@@ -291,7 +419,7 @@ for ((i = 0; i < REPO_COUNT; i++)); do
         [ -n "$line" ] && log "fsck: $line"
     done <<< "$fsck_output"
     if [ "$fsck_code" -ne 0 ]; then
-        log "ERROR $name : git fsck 异常（Git 退出码: $fsck_code）"
+        log "ERROR $name : git fsck 异常（Git 退出码: ${fsck_code}）"
         HAD_ERRORS=1
         continue
     fi
@@ -299,6 +427,30 @@ for ((i = 0; i < REPO_COUNT; i++)); do
 
     # 异地 mirror 副本
     if [ -n "$offsite" ]; then
+        # 防呆护栏：push --mirror 会把异地端 refs 对齐成本地状态，删除本地没有
+        # 的 ref。若异地端存在本地 mirror 缺少的备份轮次（例如本地备份被误删后
+        # 从源仓库重建，而异地端仍保有灾难前的 refs/backup/*），推送会把这些
+        # 灾难前数据一并删光。此时拒绝推送，要求先人工从异地恢复；确要重新
+        # 开始，先清空异地仓库。
+        log "检查异地端 refs"
+        offsite_refs="$(git ls-remote "$offsite" 2>/dev/null)" || {
+            log "ERROR $name : 无法读取异地端 refs（Git 退出码: $?），拒绝执行异地推送"
+            HAD_ERRORS=1
+            continue
+        }
+        # 对比两端 refs/backup/<run-id> 的轮次集合：异地端有而本地没有的轮次，
+        # 推送后必然丢失
+        missing_ids="$(
+            comm -13 \
+                <(git -C "$repo_path" for-each-ref --format='%(refname)' refs/backup | awk -F/ 'NF>=3 {print $3}' | sort -u) \
+                <(awk 'NF>=2 {print $2}' <<<"$offsite_refs" | awk -F/ '$1=="refs" && $2=="backup" && NF>=3 {print $3}' | sort -u)
+        )"
+        if [ -n "$missing_ids" ]; then
+            log "ERROR $name : 异地端存在本地 mirror 缺少的备份轮次（$(echo "$missing_ids" | head -5 | tr '\n' ' ')等），push --mirror 会删除这些 refs/backup/*。已拒绝推送。若本地备份丢失，请先按 README 恢复步骤从异地 mirror 恢复；确要重新开始，请先清空异地仓库"
+            HAD_ERRORS=1
+            continue
+        fi
+
         log "开始推送异地 mirror"
         git -C "$repo_path" push --mirror "$offsite" || {
             log "ERROR $name : 推送异地 mirror 失败（Git 退出码: $?）"
