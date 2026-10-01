@@ -461,6 +461,31 @@ try
             Log "fetch 完成"
 
             # ----------------------
+            # 空源仓库
+            # ----------------------
+
+            # fetch 后本地 mirror 仍没有任何分支和 tag，说明源仓库从未有可备份的
+            # 内容（仓库本就为空，或首次备份前已被清空）。跳过后续步骤并记
+            # WARNING，不算失败。
+            $LocalRefLines = & git for-each-ref `
+                --format="%(refname)" `
+                refs/heads `
+                refs/tags
+            Assert-GitSuccess "读取本地 refs"
+
+            $LocalRefCount = 0
+            if ($null -ne $LocalRefLines)
+            {
+                $LocalRefCount = @($LocalRefLines).Count
+            }
+
+            if ($LocalRefCount -eq 0)
+            {
+                Log "WARNING ${Name} : 源仓库没有任何分支和 tag，跳过 snapshot、fsck 与异地推送"
+                continue
+            }
+
+            # ----------------------
             # refs snapshot
             # ----------------------
 

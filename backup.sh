@@ -308,6 +308,20 @@ for ((i = 0; i < REPO_COUNT; i++)); do
     }
     log "fetch 完成"
 
+    # 空源仓库：fetch 后本地 mirror 仍没有任何分支和 tag，说明源仓库从未有可备份
+    # 的内容（仓库本就为空，或首次备份前已被清空）。跳过该仓库的后续步骤并记
+    # WARNING，不算失败。
+    if ! local_ref_list="$(git -C "$repo_path" for-each-ref --format='%(refname)' refs/heads refs/tags)"; then
+        log "ERROR $name : 读取本地 refs 失败（Git 退出码: $?）"
+        HAD_ERRORS=1
+        continue
+    fi
+    local_ref_count="$(awk 'NF {c++} END {print c+0}' <<<"$local_ref_list")"
+    if [ "$local_ref_count" -eq 0 ]; then
+        log "WARNING $name : 源仓库没有任何分支和 tag，跳过 snapshot、fsck 与异地推送"
+        continue
+    fi
+
     # refs snapshot
     snapshot="$SNAPSHOT_ROOT/$name-$run_id.txt"
     git -C "$repo_path" show-ref > "$snapshot" || {
