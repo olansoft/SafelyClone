@@ -548,6 +548,53 @@ try
 
             if (![string]::IsNullOrWhiteSpace($OffsiteMirrorUrl))
             {
+                # 防呆护栏：push --mirror 会把异地端 refs 对齐成本地状态，删除本地
+                # 没有的 ref。若异地端存在本地 mirror 缺少的备份轮次（例如本地备份
+                # 被误删后从源仓库重建，而异地端仍保有灾难前的 refs/backup/*），
+                # 推送会把这些灾难前数据一并删光。此时拒绝推送，要求先人工从异地
+                # 恢复；确要重新开始，先清空异地仓库。
+                Log "检查异地端 refs"
+
+                $RemoteRefs = @(
+                    & git ls-remote $OffsiteMirrorUrl 2>$null
+                )
+                $LsRemoteExit = $LASTEXITCODE
+
+                if ($LsRemoteExit -ne 0)
+                {
+                    throw "无法读取异地端 refs（Git 退出码: $LsRemoteExit），拒绝执行异地推送"
+                }
+
+                # 对比两端 refs/backup/<run-id> 的轮次集合：异地端有而本地没有的
+                # 轮次，推送后必然丢失
+                $LocalBackupRunIds = @(
+                    & git for-each-ref `
+                        --format="%(refname)" `
+                        refs/backup |
+                    ForEach-Object { ($_ -split "/")[2] } |
+                    Sort-Object -Unique
+                )
+
+                $RemoteBackupRunIds = @(
+                    $RemoteRefs |
+                    ForEach-Object { ($_ -split "\s+")[1] } |
+                    Where-Object { $_ -like "refs/backup/*" } |
+                    ForEach-Object { ($_ -split "/")[2] } |
+                    Sort-Object -Unique
+                )
+
+                $MissingRunIds = @(
+                    $RemoteBackupRunIds |
+                    Where-Object { $LocalBackupRunIds -notcontains $_ }
+                )
+
+                if ($MissingRunIds.Count -gt 0)
+                {
+                    $MissingPreview = ($MissingRunIds |
+                        Select-Object -First 5) -join " "
+                    throw "异地端存在本地 mirror 缺少的备份轮次（$MissingPreview 等），push --mirror 会删除这些 refs/backup/*。已拒绝推送。若本地备份丢失，请先按 README 恢复步骤从异地 mirror 恢复；确要重新开始，请先清空异地仓库"
+                }
+
                 Log "开始推送异地 mirror"
 
                 & git push --mirror $OffsiteMirrorUrl

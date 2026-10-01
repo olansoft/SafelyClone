@@ -347,6 +347,30 @@ for ((i = 0; i < REPO_COUNT; i++)); do
 
     # 异地 mirror 副本
     if [ -n "$offsite" ]; then
+        # 防呆护栏：push --mirror 会把异地端 refs 对齐成本地状态，删除本地没有
+        # 的 ref。若异地端存在本地 mirror 缺少的备份轮次（例如本地备份被误删后
+        # 从源仓库重建，而异地端仍保有灾难前的 refs/backup/*），推送会把这些
+        # 灾难前数据一并删光。此时拒绝推送，要求先人工从异地恢复；确要重新
+        # 开始，先清空异地仓库。
+        log "检查异地端 refs"
+        offsite_refs="$(git ls-remote "$offsite" 2>/dev/null)" || {
+            log "ERROR $name : 无法读取异地端 refs（Git 退出码: $?），拒绝执行异地推送"
+            HAD_ERRORS=1
+            continue
+        }
+        # 对比两端 refs/backup/<run-id> 的轮次集合：异地端有而本地没有的轮次，
+        # 推送后必然丢失
+        missing_ids="$(
+            comm -13 \
+                <(git -C "$repo_path" for-each-ref --format='%(refname)' refs/backup | awk -F/ 'NF>=3 {print $3}' | sort -u) \
+                <(awk 'NF>=2 {print $2}' <<<"$offsite_refs" | awk -F/ '$1=="refs" && $2=="backup" && NF>=3 {print $3}' | sort -u)
+        )"
+        if [ -n "$missing_ids" ]; then
+            log "ERROR $name : 异地端存在本地 mirror 缺少的备份轮次（$(echo "$missing_ids" | head -5 | tr '\n' ' ')等），push --mirror 会删除这些 refs/backup/*。已拒绝推送。若本地备份丢失，请先按 README 恢复步骤从异地 mirror 恢复；确要重新开始，请先清空异地仓库"
+            HAD_ERRORS=1
+            continue
+        fi
+
         log "开始推送异地 mirror"
         git -C "$repo_path" push --mirror "$offsite" || {
             log "ERROR $name : 推送异地 mirror 失败（Git 退出码: $?）"
