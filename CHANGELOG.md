@@ -1,0 +1,15 @@
+# Changelog
+
+SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `Added / Changed / Fixed / Deprecated / Removed / Security` 分组。版本号遵循语义化版本，发布以 Git 附注 tag 为准。
+
+## [1.0.0] - 2026-10-02
+
+首个版本。
+
+### Added
+
+- 双平台备份脚本：`backup.ps1`（PowerShell 5 / 7）与 `backup.sh`（bash ≥ 4.4），读取同一份 `config.json`，备份产物两平台逐字节一致。
+- 每轮 fetch 前把全部分支与 tag 固定为 `refs/backup/<run-id>/…` 保护 ref；源端强制改写或删除分支后，旧提交在备份中仍可达。
+- refs 文本快照与按 `snapshot_keep_days` 的自动清理（缺省或 `null` 视为不清理）。
+- 可选 `offsite_mirror_url` 异地复制：本地 `git fsck --full` 通过后执行 `git push --mirror`。
+- 单仓库失败不阻断其余仓库，整轮以退出码 `1` 结束；日志以 `========== Backup Start/Finished ==========` 作为成功判定依据。
