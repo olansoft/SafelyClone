@@ -145,7 +145,7 @@ chmod +x backup.sh
 - **子模块**（gitlink）：仓库中记录的是子模块仓库的 URL 与 commit 号，子模块仓库本身的提交不在备份里。日志会列出所有出现 gitlink 的路径；恢复这些路径需要按 commit 号另行获取对应子模块仓库。
 - **Git LFS**（`.gitattributes` 中含 `filter=lfs`）：仓库中只有指针文件，大文件实际存放在 LFS 存储服务上。日志会列出触发 LFS 的属性行；LFS 服务端的数据不在备份里。
 
-若仓库使用了子模块，请把子模块的上游仓库也加入 `repositories` 一并备份。
+若仓库使用了这两类内容，请把它们的上游仓库也加入 `repositories` 一并备份（子模块）或等待 LFS 备份能力（见 CHANGELOG 中的计划说明）。
 
 ### 并发保护
 
@@ -173,6 +173,61 @@ Windows 任务计划程序：
 ```powershell
 schtasks /Create /TN "SafelyClone" /SC DAILY /ST 02:00 /TR "powershell -ExecutionPolicy Bypass -File C:\path\to\SafelyClone\backup.ps1"
 ```
+
+### 失败通知（webhook 包装）
+
+工具本身只产生退出码和日志，不发通知。推荐在计划任务里包一层“备份后推送结果”的包装脚本，备份失败时向你的 webhook 地址 POST 一条 JSON 消息。绝大多数通知服务（Slack 兼容Incoming Webhook、企业微信、钉钉、Telegram 等）都接受这种标准形态的 HTTP POST，具体字段格式按你所用服务的文档调整。
+
+Linux：新建包装脚本（如 `safelyclone-notify.sh`，与 `backup.sh` 同目录）：
+
+```bash
+#!/usr/bin/env bash
+# SafelyClone 失败通知包装：备份退出码非零时向 webhook 推送一条消息
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LOG_FILE="$HOME/SafelyClone/logs/backup.log"
+WEBHOOK_URL="https://webhook.example/your-path"
+
+"$SCRIPT_DIR/backup.sh"
+CODE=$?
+
+if [ "$CODE" -ne 0 ]; then
+    TODAY="$(date +%F)"
+    ERRORS="$(grep -c "^$TODAY .*  ERROR " "$LOG_FILE")"
+    curl -fsS -X POST -H "Content-Type: application/json" \
+        -d "{\"text\": \"SafelyClone 备份失败：退出码 $CODE，今日 ERROR $ERRORS 条\"}" \
+        "$WEBHOOK_URL"
+fi
+```
+
+计划任务改为指向包装脚本：
+
+```cron
+0 2 * * * /path/to/SafelyClone/safelyclone-notify.sh
+```
+
+Windows：新建包装脚本（如 `safelyclone-notify.ps1`）：
+
+```powershell
+# SafelyClone 失败通知包装：备份退出码非零时向 webhook 推送一条消息
+$ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LogFile = Join-Path $HOME "SafelyClone\logs\backup.log"
+$WebhookUrl = "https://webhook.example/your-path"
+
+& powershell -ExecutionPolicy Bypass -File (Join-Path $ScriptDir "backup.ps1")
+$Code = $LASTEXITCODE
+
+if ($Code -ne 0)
+{
+    $Today = Get-Date -Format "yyyy-MM-dd"
+    $Errors = (Select-String -Path $LogFile -Pattern "^$Today .*  ERROR ").Count
+    $Body = @{ text = "SafelyClone 备份失败：退出码 $Code，今日 ERROR $Errors 条" } | ConvertTo-Json
+    Invoke-RestMethod -Method Post -ContentType "application/json" -Body $Body -Uri $WebhookUrl
+}
+```
+
+任务计划程序改为指向包装脚本（`/TR "powershell -ExecutionPolicy Bypass -File C:\path\to\SafelyClone\safelyclone-notify.ps1"`）。
+
+两点建议：webhook 地址写在包装脚本里，不要写进 `config.json`；上面例子只在失败时通知，若还想监控“计划任务根本没跑”，可改为每次运行都推送一条成功/失败摘要，或让通知服务对超时未收到消息（心跳）告警。
 
 ## 灾难发生后的恢复步骤
 
