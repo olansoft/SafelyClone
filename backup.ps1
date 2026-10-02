@@ -680,6 +680,84 @@ try
             }
 
             # ----------------------
+            # 子模块与 LFS 检测（只读，不影响退出码）
+            # ----------------------
+
+            # mirror 只备份 gitlink 指针与 LFS 指针文件，不含子模块仓库内容和
+            # LFS 对象本身。检测到时列出清单并记 WARNING；把这两类内容纳入
+            # 备份属于计划中的新能力（见 AGENTS.md 开发计划）。
+            # 检查范围是各分支指向的提交树（tag 通常与分支共享树，不重复检查）。
+            $HeadRefs = @(
+                & git for-each-ref `
+                    --format="%(refname)" `
+                    refs/heads
+            )
+
+            $TreeShas = @(
+                $HeadRefs |
+                ForEach-Object { (& git rev-parse "$($_)^{tree}").Trim() } |
+                Sort-Object -Unique
+            )
+
+            $GitlinkPaths = @()
+            $AttrShas = @()
+
+            foreach ($TreeSha in $TreeShas)
+            {
+                $TreeLines = @(
+                    & git ls-tree -r $TreeSha
+                )
+
+                $GitlinkPaths += @(
+                    $TreeLines |
+                    ForEach-Object { ($_ -split "`t", 2) } |
+                    Where-Object { $_[0] -match "^160000" } |
+                    ForEach-Object { $_[1] }
+                )
+
+                $AttrShas += @(
+                    $TreeLines |
+                    ForEach-Object { ($_ -split "`t", 2) } |
+                    Where-Object {
+                        $_[0] -match "^100" -and
+                        $_[1] -match "(^|/)\.gitattributes$"
+                    } |
+                    ForEach-Object { (($_[0] -split " ")[2]) }
+                )
+            }
+
+            $GitlinkPaths = @($GitlinkPaths | Sort-Object -Unique)
+
+            if ($GitlinkPaths.Count -gt 0)
+            {
+                $GitlinkPreview = ($GitlinkPaths |
+                    Select-Object -First 10) -join " "
+                Log "WARNING ${Name} : 检测到子模块（gitlink）共 $($GitlinkPaths.Count) 处：$GitlinkPreview；备份与异地副本不含子模块仓库本身的内容，恢复时需按各路径记录的 commit 号另行获取"
+            }
+
+            $LfsLines = @()
+            foreach ($AttrSha in ($AttrShas | Sort-Object -Unique))
+            {
+                $AttrText = (& git cat-file blob $AttrSha 2>$null)
+                if ($null -ne $AttrText)
+                {
+                    $LfsLines += @(
+                        $AttrText |
+                        Where-Object { $_ -match "filter=lfs" }
+                    )
+                }
+            }
+
+            $LfsLines = @($LfsLines | Sort-Object -Unique)
+
+            if ($LfsLines.Count -gt 0)
+            {
+                $LfsPreview = ($LfsLines |
+                    Select-Object -First 5) -join " "
+                Log "WARNING ${Name} : 检测到 Git LFS（.gitattributes 含 filter=lfs）：$LfsPreview；备份只含 LFS 指针文件，不含 LFS 对象本身"
+            }
+
+            # ----------------------
             # refs snapshot
             # ----------------------
 

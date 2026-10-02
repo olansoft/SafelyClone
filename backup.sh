@@ -402,6 +402,39 @@ for ((i = 0; i < REPO_COUNT; i++)); do
         continue
     fi
 
+    # ---------- 子模块与 LFS 检测（只读，不影响退出码） ----------
+    # mirror 只备份 gitlink 指针与 LFS 指针文件，不含子模块仓库内容和 LFS
+    # 对象本身。检测到时列出清单并记 WARNING；把这两类内容纳入备份属于
+    # 计划中的新能力（见 AGENTS.md 开发计划）。
+    # 检查范围是各分支指向的提交树（tag 通常与分支共享树，不重复检查）。
+    tree_shas="$(git -C "$repo_path" for-each-ref --format='%(refname)' refs/heads \
+        | while IFS= read -r ref; do git -C "$repo_path" rev-parse "$ref^{tree}"; done \
+        | sort -u)"
+    gitlink_paths="$(for t in $tree_shas; do
+        git -C "$repo_path" ls-tree -r "$t" | awk -F'\t' '$1 ~ /^160000/ {print $2}'
+    done | sort -u)"
+    if [ -n "$gitlink_paths" ]; then
+        gitlink_count="$(awk 'NF {c++} END {print c+0}' <<<"$gitlink_paths")"
+        gitlink_preview="$(head -10 <<<"$gitlink_paths" | tr '\n' ' ')"
+        log "WARNING $name : 检测到子模块（gitlink）共 $gitlink_count 处：${gitlink_preview}；备份与异地副本不含子模块仓库本身的内容，恢复时需按各路径记录的 commit 号另行获取"
+    fi
+
+    attr_shas="$(for t in $tree_shas; do
+        git -C "$repo_path" ls-tree -r "$t" | awk -F'\t' '{
+            n = split($1, m, " ")
+            if (n >= 3 && $2 ~ /(^|\/)\.gitattributes$/) print m[3]
+        }'
+    done | sort -u)"
+    lfs_lines=""
+    for s in $attr_shas; do
+        lfs_lines="$lfs_lines$(git -C "$repo_path" cat-file blob "$s" 2>/dev/null | grep 'filter=lfs' || true)"
+    done
+    lfs_lines="$(sort -u <<<"$lfs_lines" | sed '/^$/d')"
+    if [ -n "$lfs_lines" ]; then
+        lfs_preview="$(head -5 <<<"$lfs_lines" | tr '\n' ' ')"
+        log "WARNING $name : 检测到 Git LFS（.gitattributes 含 filter=lfs）：${lfs_preview}；备份只含 LFS 指针文件，不含 LFS 对象本身"
+    fi
+
     # refs snapshot
     snapshot="$SNAPSHOT_ROOT/$name-$run_id.txt"
     git -C "$repo_path" show-ref > "$snapshot" || {
