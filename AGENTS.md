@@ -79,4 +79,8 @@ bash 会把变量名后紧跟的全角标点（如 `）`）并入变量名，`se
 1. **remote set-url 对齐**：mirror 的 origin 在 clone 时固化，仓库迁移/改名后 config 中的 `url` 变化不会生效（GitHub 改名有重定向，暂可容忍）。计划：每轮 fetch 前按 config 校准 `git remote set-url origin <url>`，与骤减检查的状态文件配合防误判。
 2. **offsite 目标类型校验**：托管 Git 服务（GitHub/Gitee 等）可能拒收 `refs/backup/*` 自定义 ref 或 `refs/pull/*`，push --mirror 报错只记日志。计划：识别托管地址并给出配置建议，或改用 refspec 白名单推送。
 3. **PowerShell 5.1 的 stderr 问题**：`git fsck --full 2>&1` 在 `$ErrorActionPreference = "Stop"` 下，git 写 stderr（notice、dangling 提示）会包装成 ErrorRecord 触发 terminating error，导致正常仓库被误记 ERROR。待 Windows 冒烟测试确认后修复（方案：`2>&1` 改为经 cmd 重定向或临时 `$ErrorActionPreference = "Continue"`）。
-4. **失败通知与监控机制**：基于现有信号（退出码、`ERROR/WARNING` 日志行、`Backup Finished` 文案）对接外部通知；方案需用户确认后实施。
+4. **失败通知与监控机制（工具层）**：外部 webhook 包装方案已写入 README「失败通知（webhook 包装）」。工具层计划：内置 `notify_url` 配置，整轮结束时 POST 摘要（成功/失败、ERROR 数），需处理通知服务不可达的重试与静默，不能影响备份退出码。
+5. **子模块备份能力**：检测已内置（列出 gitlink 路径并记 WARNING）。计划：解析 `.gitmodules`，把子模块仓库按其记录的 commit 自动纳入备份（每子模块独立 mirror + 固定 ref），恢复文档同步补充按 commit 对齐的步骤。
+6. **Git LFS 备份能力**：检测已内置（识别 `filter=lfs` 属性行并记 WARNING）。计划：安装 git-lfs 后执行 `git lfs fetch --all` 把 LFS 对象纳入备份，需新增依赖说明与恢复路径（LFS 对象还原）。
+
+refs/notes 与 refs/replace 经评估维持忽略（日常极少使用；删除型破坏下本地残留可手工恢复；主提交历史已有保护 ref 覆盖）。

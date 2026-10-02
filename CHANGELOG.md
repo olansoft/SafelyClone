@@ -2,6 +2,13 @@
 
 SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `Added / Changed / Fixed / Deprecated / Removed / Security` 分组。版本号遵循语义化版本，发布以 Git 附注 tag 为准。
 
+## [1.2.0] - 2026-10-02
+
+### Added
+
+- 子模块与 Git LFS 检测：每轮备份时扫描各分支提交树，发现 gitlink（子模块）或 `filter=lfs` 属性即在日志中列出清单并记 `WARNING`。两者的仓库内容/大文件对象本身不在备份范围内（把子模块仓库加入 `repositories` 可一并备份；LFS 对象备份在计划中）。
+- README 新增「失败通知（webhook 包装）」：以标准 webhook 为例给出 Linux 与 Windows 的计划任务包装脚本，备份失败时 POST 一条 JSON 消息。
+
 ## [1.1.0] - 2026-10-02
 
 ### Added
