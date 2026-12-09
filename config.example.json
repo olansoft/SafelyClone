@@ -7,6 +7,8 @@
 
   "ref_drop_alert_ratio": 80,
 
+  "git_timeout": 600,
+
   "repositories": [
     {
       "name": "my-project",
