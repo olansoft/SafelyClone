@@ -2,14 +2,72 @@
 
 SafelyClone 是一个 Git 仓库备份工具：按一份配置把多个远程仓库保存为本地 bare mirror，并在每次从源仓库更新**之前**，把所有分支和 tag 的当前 ref 固定到 mirror 内的 `refs/backup/<run-id>/…`。因此即使源仓库误删了分支、被强制推送改写了历史、甚至被清空重建，旧提交在备份中仍然可达，可以随时恢复。
 
-同一套工具有两个平台实现，读取同一份 `config.json`：
+同一套工具有三种实现，读取同一份 `config.json`：
 
-- `backup.ps1` — Windows（PowerShell 5 / 7）
-- `backup.sh` — Linux（bash ≥ 4.4）
+- `safelyclone` — Python 3.10+ 的跨平台 CLI（Linux / macOS / Windows），当前实现，提供备份、保护轮次查询与恢复
+- `backup.ps1` — Windows（PowerShell 5 / 7），旧实现，只提供备份
+- `backup.sh` — Linux（bash ≥ 4.4），旧实现，只提供备份
+
+三者的备份产物（`repos/`、`snapshots/`、`logs/`、mirror 内的 `refs/backup/*` 与状态文件）完全通用：一端备份出的 mirror 可以直接拿到另一端继续更新或用于恢复。
 
 > 备份并不等于已经异地容灾。必须配置 `offsite_mirror_url` 并确认日志中出现“异地 mirror 推送完成”，才有第二份独立副本。
 
-## 平台差异一览
+## Python CLI（safelyclone）
+
+`safelyclone` 只依赖 Python 3.10+ 标准库和已安装的 `git`，零第三方依赖，同一份代码在三个平台上运行。
+
+安装（可编辑模式）：
+
+```bash
+pip install -e .
+```
+
+不安装也能直接运行：
+
+```bash
+PYTHONPATH=src python -m safelyclone --help
+```
+
+配置文件查找顺序：`-c/--config PATH` → `./config.json` → 可执行入口同目录的 `config.json`。
+
+### 备份
+
+```bash
+safelyclone backup                        # 备份配置中的全部仓库
+safelyclone backup --repo my-project      # 只备份指定仓库（可重复）
+safelyclone backup -q                     # 不在终端输出普通进度日志，只写 backup.log
+```
+
+`--repo` 指定的名称不在配置中时立即报错退出。退出码：全部成功 `0`；配置错误、运行锁冲突或任一仓库出现 `ERROR` 为 `1`。
+
+### 查询保护轮次
+
+```bash
+safelyclone list                          # 全部仓库摘要：NAME / LOCAL_EXISTS / ROUNDS / LATEST_RUN_ID / OFFSITE
+safelyclone list my-project               # 该仓库的保护轮次，按 run_id 倒序
+safelyclone list my-project -n 0          # 不限制条数（默认 20）
+safelyclone list my-project --from-offsite  # 改为查询异地镜像的轮次
+```
+
+轮次列表的列为 `RUN_ID`、`BRANCHES`、`TAGS`、`DEFAULT_HEAD`（`<短哈希> (<日期>) <提交标题>`）；`--from-offsite` 模式下 `DEFAULT_HEAD` 只显示短哈希，不拉取提交信息。`list` 不写 `backup.log`。
+
+### 恢复
+
+```bash
+safelyclone restore my-project -o ~/Recovery/my-project                    # 最新一轮，输出可编辑工作区
+safelyclone restore my-project --run-id 20260808-120000-123 -o ~/Recovery/my-project
+safelyclone restore my-project --mode bare -o ~/Recovery/my-project.git    # 输出干净裸仓库
+safelyclone restore my-project --from-offsite --mode bare -o ~/Recovery/my-project.git
+```
+
+- `-o/--out` 必填。目标必须不存在或为空目录；已存在且非空时直接报错，不会覆盖。
+- 不传 `--run-id` 时自动选择最新的 `refs/backup/<run_id>`；镜像里没有任何保护轮次时，回退为直接提取 `refs/heads/*` 与 `refs/tags/*`。
+- `--mode bare` 输出不含 `refs/backup/*` 的干净裸仓库，并打印 `git -C <DEST> push --mirror <new_url>` 推送提示；`--mode worktree`（默认）输出可直接编辑的工作区，并清理指向临时目录的 `origin`。
+- `--from-offsite` 从配置中的 `offsite_mirror_url` 恢复，用于本地盘丢失的场景。
+- 恢复与查询对本地镜像严格只读，不修改镜像内的任何 ref 或对象。
+- 恢复后会再次检测子模块与 Git LFS，并在终端打印警告。
+
+## 平台差异一览（旧脚本）
 
 | 项目 | backup.ps1（Windows） | backup.sh（Linux） |
 | --- | --- | --- |
@@ -17,13 +75,15 @@ SafelyClone 是一个 Git 仓库备份工具：按一份配置把多个远程仓
 | 配置文件解析 | 内置 ConvertFrom-Json | python3（无需 jq） |
 | 定时任务 | 任务计划程序（schtasks） | cron |
 
-两个脚本行为保持一致，备份产物（`repos/`、`snapshots/`、`logs/` 以及 mirror 内的 `refs/backup/*`）在两个平台之间完全通用且逐字节一致：一端备份出的 mirror 可以直接拿到另一端继续更新或用于恢复。
+两个旧脚本行为保持一致，备份产物（`repos/`、`snapshots/`、`logs/` 以及 mirror 内的 `refs/backup/*`）在两个平台之间完全通用且逐字节一致：一端备份出的 mirror 可以直接拿到另一端继续更新或用于恢复。`safelyclone` 沿用同一套布局与命名，并额外提供查询与恢复命令。
 
 ## 依赖
 
-**Windows**：安装 Git for Windows 即可，JSON 解析由 PowerShell 内置完成，无额外依赖。
+**Python CLI（推荐）**：Python 3.10+ 与 `git`，无第三方依赖。
 
-**Linux** 需要 `bash`（≥ 4.4，主流发行版默认满足）、`git` 和 `python3`（仅用于解析 `config.json`）。
+**Windows（旧脚本）**：安装 Git for Windows 即可，JSON 解析由 PowerShell 内置完成，无额外依赖。
+
+**Linux（旧脚本）** 需要 `bash`（≥ 4.4，主流发行版默认满足）、`git` 和 `python3`（仅用于解析 `config.json`）。
 
 Debian / Ubuntu：
 
@@ -60,12 +120,14 @@ refs/backup/20260808-120000-123/default-head
 
 这些 ref 指向 **fetch 前** 的提交，因此在源端分支被强制改写或删除时，旧提交仍保持可达；`git gc` 不会把仍被这些 ref 引用的对象清除。保护 ref 默认不自动删除。`snapshots/*.txt` 仅用于审计，会按 `snapshot_keep_days` 清理，不能替代保护 ref。
 
+`safelyclone` 对保护 ref 做了去重：当前分支/tag 与最新一轮 `refs/backup/<run-id>/` 完全一致时跳过写入新轮次（记 INFO）。若本轮因此跳过、而 fetch 后 refs 发生变化（上游新增了提交或 tag），会用本轮 run-id 补写一轮，使新状态在当轮就得到保护；补写不会覆盖 fetch 前已固定的任何 ref。
+
 ## 配置
 
-首次使用时，先把模板复制为实际配置（两个平台的脚本读取同一份）：
+首次使用时，先把模板复制为实际配置（三种实现读取同一份）：
 
 ```bash
-cp config.example.json config.json        # Linux
+cp config.example.json config.json        # Linux / macOS
 copy config.example.json config.json      # Windows
 ```
 
@@ -76,6 +138,8 @@ copy config.example.json config.json      # Windows
   "backup_root": "~/SafelyClone",
   "git_proxy": "https://your-proxy.example/",
   "snapshot_keep_days": 30,
+  "ref_drop_alert_ratio": 80,
+  "git_timeout": 600,
   "repositories": [
     {
       "name": "my-project",
@@ -88,12 +152,13 @@ copy config.example.json config.json      # Windows
 
 字段说明：
 
-- `backup_root`：本地备份根目录；应位于可靠磁盘，而非唯一的数据副本。两个平台都支持以 `~/` 开头（自动展开为用户主目录），也接受绝对路径或相对路径（相对路径按启动脚本时的工作目录解析）。
-- `git_proxy`：可选。非空时，clone 和 fetch 会通过 `url.<git_proxy><url>.insteadOf=<url>` 临时重写访问地址（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理），mirror 的 origin 始终保存原始源 URL，修改代理不会改动 origin。首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。
+- `backup_root`：本地备份根目录；应位于可靠磁盘，而非唯一的数据副本。支持以 `~/` 开头（自动展开为用户主目录），也接受绝对路径或相对路径（相对路径按启动时的工作目录解析）。
+- `git_proxy`：可选。非空时，clone 和 fetch 会通过 `url.<git_proxy><url>.insteadOf=<url>` 临时重写访问地址（示例中的 `https://your-proxy.example/` 仅为占位，换成你实际使用的代理），mirror 的 origin 始终保存原始源 URL，修改代理不会改动 origin。首尾空白会被去除，去除后为空（含仅空白字符）则视为未配置代理。不需要代理则设为 `""`。代理只作用于源仓库访问，异地端操作不经代理。
 - `snapshot_keep_days`：refs 文本快照保留天数。缺省或 `null` 视为 `0`；必须是整数（接受整数字符串如 `"30"`），其他值会在启动时直接报错并以退出码 `1` 结束。设为 `0` 或负数表示不自动清理。
-- `ref_drop_alert_ratio`：refs 数量骤减告警阈值（百分比，`0`–`100`）。缺省或 `null` 视为 `0`（关闭）。非 0 时，脚本每轮用 `git ls-remote` 探测源仓库的 refs 总数，与上一轮记录（保存在 mirror 内的 `safelyclone-upstream-refs.txt`）比较：低于上一轮数量的该百分比（向上取整）就记 `ERROR` 并使整轮退出码为 `1`（备份本身继续执行），日志会列出消失的 ref；上一轮非零而本轮归零按“源仓库可能已被清空”处理，记 `ERROR` 并跳过该仓库的后续步骤。建议 `80`。
+- `ref_drop_alert_ratio`：refs 数量骤减告警阈值（百分比，`0`–`100`）。缺省或 `null` 视为 `0`（关闭）。非 0 时，每轮用 `git ls-remote` 探测源仓库的 refs 总数，与上一轮记录（保存在 mirror 内的 `safelyclone-upstream-refs.txt`）比较：低于上一轮数量的该百分比（向上取整）就记 `ERROR` 并使整轮退出码为 `1`（备份本身继续执行），日志会列出消失的 ref；上一轮非零而本轮归零按“源仓库可能已被清空”处理，记 `ERROR` 并跳过该仓库的后续步骤。建议 `80`。
+- `git_timeout`：`safelyclone` 专用，可选。网络类 git 命令（clone、fetch、ls-remote、push）的超时秒数，缺省或 `null` 视为 `600`；必须是正整数，否则启动时报错并以退出码 `1` 结束。超时会被记为该步骤失败，不会让进程无限期挂起。
 - `offsite_mirror_url`：当前仓库的异地 bare Git 仓库地址。空字符串表示不启用异地复制。每个仓库都必须使用独立的目标地址。
-- `repositories`：需备份的仓库列表。`name` 用于本地目录名，`url` 是源仓库地址。
+- `repositories`：需备份的仓库列表。`name` 用于本地目录名（全局不可重复），`url` 是源仓库地址。
 
 ### 异地 mirror 的要求
 
@@ -111,7 +176,13 @@ git push --mirror <offsite_mirror_url>
 
 ## 运行与成功判定
 
-Windows PowerShell：
+Python CLI（三个平台通用）：
+
+```bash
+safelyclone backup            # 或 PYTHONPATH=src python -m safelyclone backup
+```
+
+旧脚本，Windows PowerShell：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\backup.ps1
@@ -119,7 +190,7 @@ powershell -ExecutionPolicy Bypass -File .\backup.ps1
 pwsh -File .\backup.ps1
 ```
 
-Linux：
+旧脚本，Linux：
 
 ```bash
 bash backup.sh
@@ -134,7 +205,7 @@ chmod +x backup.sh
 ========== Backup Finished ==========
 ```
 
-任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，脚本会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
+任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
 
 源仓库为空（没有任何分支和 tag）时，该仓库记 `WARNING` 并跳过 snapshot、`git fsck` 与异地推送，不影响整轮退出码。这类仓库没有可备份的内容；若它是“首次备份前已被清空”造成的，脚本无法凭空恢复旧历史。若上一轮源仓库仍有 refs 而本轮被清空，则按 refs 骤减记 `ERROR`（见 `ref_drop_alert_ratio`）。
 
@@ -230,6 +301,8 @@ if ($Code -ne 0)
 两点建议：webhook 地址写在包装脚本里，不要写进 `config.json`；上面例子只在失败时通知，若还想监控“计划任务根本没跑”，可改为每次运行都推送一条成功/失败摘要，或让通知服务对超时未收到消息（心跳）告警。
 
 ## 灾难发生后的恢复步骤
+
+推荐路径是用 `safelyclone` 一步完成查询与恢复（见上文「Python CLI」）：`safelyclone list my-project` 找到灾难前的 run-id，再 `safelyclone restore my-project --run-id <run-id> -o <目标目录>`。下面的手工步骤给出等价的底层命令，适用于旧脚本备份出的 mirror 或需要逐条核对 ref 的场景。
 
 以下以 `my-project` 为例，每个步骤分别给出 PowerShell 与 bash 命令，效果一致。若本地磁盘损坏，则先从异地 mirror 获取同一个 `.git` 目录，再执行相同步骤。
 
