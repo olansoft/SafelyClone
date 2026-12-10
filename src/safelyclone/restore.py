@@ -14,11 +14,14 @@ from pathlib import Path
 from typing import Iterable, Sequence
 
 from .config import Config, Repository
+from .events import AnomalyEvent, latest_clean_run_id, read_events
 from .git_ops import GitRunner, first_error
 from .inspector import inspect_repository, report_inspection
 from .pause import status_label
 
-__all__ = ["RestoreError", "run_list", "run_restore"]
+__all__ = ["CLEAN_ROUND_NOTE", "RestoreError", "run_list", "run_restore"]
+
+CLEAN_ROUND_NOTE = "<- 异常前最后干净轮次"
 
 
 class RestoreError(Exception):
@@ -179,9 +182,70 @@ def run_list(
         print(f"{repo.name}: 未找到保护轮次")
         return 0
 
-    rows = [[entry.run_id, str(entry.branches), str(entry.tags), heads[entry.run_id]] for entry in ordered]
-    print(_render_table(["RUN_ID", "BRANCHES", "TAGS", "DEFAULT_HEAD"], rows))
+    events: list[AnomalyEvent] = []
+    if not from_offsite:
+        events = read_events(config.backup_root, repo.name)
+
+    clean_ids = {event.clean_run_id for event in events if event.clean_run_id}
+    rows = [
+        [
+            entry.run_id,
+            str(entry.branches),
+            str(entry.tags),
+            heads[entry.run_id],
+            CLEAN_ROUND_NOTE if entry.run_id in clean_ids else "",
+        ]
+        for entry in ordered
+    ]
+    _print_rounds_with_events(rows, ordered, events)
     return 0
+
+
+def _print_rounds_with_events(
+    rows: Sequence[Sequence[str]],
+    ordered: Sequence[_Round],
+    events: Sequence[AnomalyEvent],
+) -> None:
+    """按 run_id 倒序渲染轮次表，并把异常事件作为分界线穿插到对应位置。
+
+    事件位置：比 ``event.run_id`` 更新的轮次之下、``event.clean_run_id`` 行之上。
+    仅渲染时间上不早于当前窗口最旧 run_id 的事件，避免历史事件在底部堆积。
+    """
+    headers = ["RUN_ID", "BRANCHES", "TAGS", "DEFAULT_HEAD", "NOTE"]
+    widths = [len(header) for header in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def format_row(cells: Sequence[str]) -> str:
+        return "  ".join(cell.ljust(widths[index]) for index, cell in enumerate(cells)).rstrip()
+
+    print(format_row(headers))
+
+    if not ordered:
+        return
+
+    window_oldest = ordered[-1].run_id
+    pending = sorted(
+        (event for event in events if event.run_id and event.run_id >= window_oldest),
+        key=lambda event: event.run_id,
+        reverse=True,
+    )
+    printed = 0
+    for row in rows:
+        run_id = row[0]
+        while printed < len(pending) and pending[printed].run_id > run_id:
+            _print_event(pending[printed])
+            printed += 1
+        print(format_row(row))
+    for event in pending[printed:]:
+        _print_event(event)
+
+
+def _print_event(event: AnomalyEvent) -> None:
+    label = event.reason or "anomaly"
+    detail = f" ({event.detail})" if event.detail else ""
+    print(f"    >> [{event.display_time()}] ANOMALY: {label}{detail}")
 
 
 def _preferred_branch(names: Sequence[str]) -> str:
@@ -225,11 +289,28 @@ def run_restore(
     run_id: str | None,
     mode: str,
     from_offsite: bool,
+    before_last_anomaly: bool = False,
     logger: logging.Logger,
 ) -> int:
     """把某个保护轮次恢复为裸仓库或可编辑工作区；不写 backup.log。"""
     git = GitRunner(config.git_proxy, config.git_timeout)
     repo = _require_repo(config, repo_name)
+
+    if before_last_anomaly:
+        if from_offsite:
+            raise RestoreError("--before-last-anomaly 与 --from-offsite 不能同时使用（异地端没有本地事件记录）")
+        if run_id:
+            raise RestoreError("--before-last-anomaly 与 --run-id 不能同时使用")
+        anomaly = latest_clean_run_id(read_events(config.backup_root, repo.name))
+        if anomaly is None:
+            raise RestoreError(
+                f"仓库 {repo.name} 没有可用的异常事件记录（缺少 clean_run_id），无法定位异常前轮次"
+            )
+        event, run_id = anomaly
+        print(f"命中异常事件: {event.display_time()}  {event.reason}")
+        if event.detail:
+            print(f"异常详情: {event.detail}")
+        print(f"选定异常前最后干净轮次: {run_id}")
 
     dest = Path(out).expanduser()
     if dest.exists():

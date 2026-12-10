@@ -51,12 +51,15 @@ class GitRunner:
         timeout: int | None = None,
         input_text: str | None = None,
         merge_stderr: bool = False,
+        extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         if proxy_url and self.git_proxy:
             env["GIT_CONFIG_COUNT"] = "1"
             env["GIT_CONFIG_KEY_0"] = f"url.{self.git_proxy}{proxy_url}.insteadOf"
             env["GIT_CONFIG_VALUE_0"] = proxy_url
+        if extra_env:
+            env.update(extra_env)
 
         cmd = [self._git, *[str(arg) for arg in args]]
         kwargs: dict = {
@@ -97,8 +100,17 @@ class GitRunner:
         url: str,
         *,
         cwd: Path | str | None = None,
+        c_locale: bool = False,
     ) -> subprocess.CompletedProcess[str]:
-        return self.run(args, cwd=cwd, proxy_url=url, timeout=self.timeout)
+        """源仓库操作；``c_locale=True`` 时强制 LC_ALL=C，便于按英文输出解析。"""
+        extra_env = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"} if c_locale else None
+        return self.run(
+            args,
+            cwd=cwd,
+            proxy_url=url,
+            timeout=self.timeout,
+            extra_env=extra_env,
+        )
 
     def offsite(
         self,

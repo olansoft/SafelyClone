@@ -39,8 +39,8 @@ safelyclone add                                    # 交互式向已有 config.j
 safelyclone add --url https://github.com/you/repo  # 非交互追加；仓库名从 URL 末段自动推导
 ```
 
-- `init` 默认交互式逐项询问 `backup_root`、`git_proxy`（可选）、`snapshot_keep_days`（默认 `30`）、`ref_drop_alert_ratio`（默认 `50`）、`git_timeout`（默认 `600`）、`auto_pause_on_anomaly`（默认开启），随后循环录入仓库（仓库名缺省从 URL 末段推导）；输入非法时打印具体错误并重新提示当前项。全部输入后打印 JSON 预览并询问确认，确认后原子写入（同目录临时文件 + 替换，UTF-8、`indent=2`、末尾 LF）。目标文件已存在时默认不覆盖（回车/`N` 取消，退出码 `0`）；`--force` 跳过询问直接覆盖。
-- 脚本/测试可用非交互参数：`init --non-interactive --backup-root PATH [--git-proxy URL] [--snapshot-keep-days N] [--ref-drop-alert-ratio N] [--git-timeout N] [--no-auto-pause] --repo NAME=URL[|OFFSITE_URL]`（`--repo` 可重复，至少一个）；非交互且文件已存在、未加 `--force` 时直接报错（退出码 `1`）。
+- `init` 默认交互式逐项询问 `backup_root`、`git_proxy`（可选）、`snapshot_keep_days`（默认 `30`）、`ref_drop_alert_ratio`（默认 `50`）、`git_timeout`（默认 `600`）、`anomaly_policy`（`pause` / `local-only` / `off`，默认 `pause`），随后循环录入仓库（仓库名缺省从 URL 末段推导）；输入非法时打印具体错误并重新提示当前项。全部输入后打印 JSON 预览并询问确认，确认后原子写入（同目录临时文件 + 替换，UTF-8、`indent=2`、末尾 LF）。目标文件已存在时默认不覆盖（回车/`N` 取消，退出码 `0`）；`--force` 跳过询问直接覆盖。
+- 脚本/测试可用非交互参数：`init --non-interactive --backup-root PATH [--git-proxy URL] [--snapshot-keep-days N] [--ref-drop-alert-ratio N] [--git-timeout N] [--anomaly-policy {pause,local-only,off}] --repo NAME=URL[|OFFSITE_URL]`（`--no-auto-pause` 作为兼容别名等价于 `--anomaly-policy off`）（`--repo` 可重复，至少一个）；非交互且文件已存在、未加 `--force` 时直接报错（退出码 `1`）。
 - `add` 默认交互式提示 `url`、`name`（自动从 URL 推导，校验不重名）、`offsite_mirror_url`（可选），确认后原子写回；同时提供 `--url` 时进入非交互模式（`--name`、`--offsite` 可选）。配置文件不存在时报错并提示先执行 `safelyclone init`。
 - 交互过程中按 Ctrl-C 或输入结束（EOF）时不写入任何文件，退出码为 `1`。
 
@@ -63,19 +63,35 @@ safelyclone list my-project -n 0          # 不限制条数（默认 20）
 safelyclone list my-project --from-offsite  # 改为查询异地镜像的轮次
 ```
 
-轮次列表的列为 `RUN_ID`、`BRANCHES`、`TAGS`、`DEFAULT_HEAD`（`<短哈希> (<日期>) <提交标题>`）；`--from-offsite` 模式下 `DEFAULT_HEAD` 只显示短哈希，不拉取提交信息。`list` 不写 `backup.log`。无参摘要的 `STATUS` 列显示 `active`，或暂停中的 `paused (<reason>)`（见下文）。
+轮次列表的列为 `RUN_ID`、`BRANCHES`、`TAGS`、`DEFAULT_HEAD`（`<短哈希> (<日期>) <提交标题>`）、`NOTE`；`--from-offsite` 模式下 `DEFAULT_HEAD` 只显示短哈希，不拉取提交信息。`list` 不写 `backup.log`。无参摘要的 `STATUS` 列显示 `active`、`paused (<reason>)`（全暂停）或 `local-only (<reason>)`（仅停异地推送，见下文）。
+
+本地模式下 `list <REPO>` 还会读取 `state/<name>.events.jsonl`，把异常事件以分界线行穿插进轮次表（位于 `clean_run_id` 行之上、比 `run_id` 更新的轮次之下），并在被事件引用为异常前最后干净轮次的 `run_id` 行标注 `NOTE`：
+
+```text
+RUN_ID                   BRANCHES  TAGS  DEFAULT_HEAD                     NOTE
+20261210-030001-111      4         12    f9e8d7c (2026-12-09) cleanup
+    >> [2026-12-09 03:00:05] ANOMALY: ref_drop (上游 refs 16 -> 4，消失: refs/heads/dev ...)
+20261209-030001-222      4         12    a1b2c3d (2026-12-08) fix: leak       <- 异常前最后干净轮次
+```
+
+损坏的事件行会被跳过并向 `stderr` 打印警告；使用 `-n/--limit N` 截断时只渲染时间上不早于窗口最旧 `run_id` 的事件。
 
 ### 暂停与恢复备份（pause / resume）
 
-源仓库被清空或 refs 数量骤减时，若 `auto_pause_on_anomaly` 为 `true`（默认），当轮记 `ERROR` 并自动把该仓库标记为暂停，后续 `backup` 直接跳过它（记 `WARNING`，不置退出码错误，避免定时任务持续误报）。确认源仓库状态无误后，用 `resume` 恢复：
+`anomaly_policy`（默认 `pause`）决定源仓库清空或 refs 骤减时的处理方式：
+
+- `pause`：当轮记 `ERROR` 并把仓库标记为全暂停（`scope=all`），后续 `backup` 直接跳过它（记 `WARNING`，不置退出码错误，避免定时任务持续误报）。
+- `local-only`：当轮同样记 `ERROR`，但只暂停异地推送（`scope=offsite`），本地继续保护 ref、`fetch`、snapshot 与 `git fsck`，并把基线更新为本轮结果（避免每轮重复触发同一历史异常）。后续各轮正常本地备份、只跳过异地推送且返回 `0`。
+- `off`：只记 `ERROR`，不写暂停状态（与原行为一致）。
 
 ```bash
-safelyclone pause my-project                      # 手动暂停（--detail TEXT 自定义原因）
-safelyclone resume my-project                     # 恢复；默认删除旧基线，下次备份按当前源仓库状态重建
+safelyclone pause my-project                      # 手动全暂停（--detail TEXT 自定义原因）
+safelyclone pause my-project --scope offsite      # local-only：仅暂停异地推送
+safelyclone resume my-project                     # 恢复（对 all / offsite 都适用）；默认删除旧基线
 safelyclone resume my-project --keep-baseline     # 源仓库已自行恢复原状时保留旧基线校验
 ```
 
-暂停状态不写 `config.json`，而是存放在 `<backup_root>/state/<name>.pause.json`（含暂停时间、原因枚举 `upstream_empty` / `ref_drop` / `manual`、详情与触发轮次 `run_id`）。它与裸仓库目录分离，因此首次 clone 之前也能手动暂停。`pause`/`resume` 都不写 `backup.log`；对未暂停的仓库执行 `resume` 时打印提示并以 `0` 返回。触发自动暂停的那一轮退出码仍为 `1`（源端清空跳过 snapshot/fsck 与异地推送并保留旧基线；refs 骤减仍执行本地 snapshot 与 `git fsck`、但跳过当轮异地推送）。`auto_pause_on_anomaly` 为 `false` 时仅记 `ERROR`、保持原有行为，不写暂停状态。
+暂停状态不写 `config.json`，而是存放在 `<backup_root>/state/<name>.pause.json`（含 `scope`、暂停时间、原因枚举 `upstream_empty` / `ref_drop` / `manual`、详情与触发轮次 `run_id`；旧文件缺少 `scope` 时按 `all` 处理）。它与裸仓库目录分离，因此首次 clone 之前也能手动暂停。`pause`/`resume` 都不写 `backup.log`；对未暂停的仓库执行 `resume` 时打印提示并以 `0` 返回。触发异常的那一轮退出码仍为 `1`（`upstream_empty` 跳过 snapshot/fsck 与异地推送；`ref_drop` 仍执行本地 snapshot 与 `git fsck`、仅跳过当轮异地推送；`pause` 策略下保留旧基线，`local-only` / `off` 更新基线）。
 
 ### 恢复
 
@@ -84,12 +100,14 @@ safelyclone restore my-project -o ~/Recovery/my-project                    # 最
 safelyclone restore my-project --run-id 20260808-120000-123 -o ~/Recovery/my-project
 safelyclone restore my-project --mode bare -o ~/Recovery/my-project.git    # 输出干净裸仓库
 safelyclone restore my-project --from-offsite --mode bare -o ~/Recovery/my-project.git
+safelyclone restore my-project --before-last-anomaly -o ~/Recovery/my-project   # 自动定位最近一次异常前的干净轮次
 ```
 
 - `-o/--out` 必填。目标必须不存在或为空目录；已存在且非空时直接报错，不会覆盖。
 - 不传 `--run-id` 时自动选择最新的 `refs/backup/<run_id>`；镜像里没有任何保护轮次时，回退为直接提取 `refs/heads/*` 与 `refs/tags/*`。
 - `--mode bare` 输出不含 `refs/backup/*` 的干净裸仓库，并打印 `git -C <DEST> push --mirror <new_url>` 推送提示；`--mode worktree`（默认）输出可直接编辑的工作区，并清理指向临时目录的 `origin`。
 - `--from-offsite` 从配置中的 `offsite_mirror_url` 恢复，用于本地盘丢失的场景。
+- `--before-last-anomaly`：读取 `state/<name>.events.jsonl`，逆序查找最近一条记录到 `clean_run_id` 的异常事件，打印命中的时间、原因、详情与选定轮次后恢复该轮次；没有事件文件或没有可用的 `clean_run_id` 时报错退出（退出码 `1`）。与 `--run-id`、`--from-offsite` 互斥。
 - 恢复与查询对本地镜像严格只读，不修改镜像内的任何 ref 或对象。
 - 恢复后会再次检测子模块与 Git LFS，并在终端打印警告。
 
@@ -133,6 +151,7 @@ sudo yum install git python3
 ├── snapshots/my-project-<run-id>.txt   # 每轮 fetch 后的 refs 清单
 ├── logs/backup.log                     # 运行日志
 ├── state/my-project.pause.json         # 暂停状态（仅暂停中的仓库存在）
+├── state/my-project.events.jsonl       # 异常事件记录（发生过异常后存在）
 └── safelyclone-lock/                   # 运行锁目录，仅在脚本运行期间存在
 ```
 
@@ -167,7 +186,7 @@ copy config.example.json config.json      # Windows
   "snapshot_keep_days": 30,
   "ref_drop_alert_ratio": 80,
   "git_timeout": 600,
-  "auto_pause_on_anomaly": true,
+  "anomaly_policy": "pause",
   "repositories": [
     {
       "name": "my-project",
@@ -185,7 +204,8 @@ copy config.example.json config.json      # Windows
 - `snapshot_keep_days`：refs 文本快照保留天数。缺省或 `null` 视为 `0`；必须是整数（接受整数字符串如 `"30"`），其他值会在启动时直接报错并以退出码 `1` 结束。设为 `0` 或负数表示不自动清理。
 - `ref_drop_alert_ratio`：refs 数量骤减告警阈值（百分比，`0`–`100`）。缺省或 `null` 视为 `0`（关闭）。非 0 时，每轮用 `git ls-remote` 探测源仓库的 refs 总数，与上一轮记录（保存在 mirror 内的 `safelyclone-upstream-refs.txt`）比较：低于上一轮数量的该百分比（向上取整）就记 `ERROR` 并使整轮退出码为 `1`（备份本身继续执行），日志会列出消失的 ref；上一轮非零而本轮归零按“源仓库可能已被清空”处理，记 `ERROR` 并跳过该仓库的后续步骤。建议 `80`。
 - `git_timeout`：`safelyclone` 专用，可选。网络类 git 命令（clone、fetch、ls-remote、push）的超时秒数，缺省或 `null` 视为 `600`；必须是正整数，否则启动时报错并以退出码 `1` 结束。超时会被记为该步骤失败，不会让进程无限期挂起。
-- `auto_pause_on_anomaly`：可选，缺省或 `null` 视为 `true`；其余必须是严格 JSON 布尔（`true`/`false`），字符串或数字会在启动时报错并以退出码 `1` 结束。为 `true` 时，源仓库被清空或 refs 骤减会额外写入 `<backup_root>/state/<name>.pause.json`，使后续备份跳过该仓库；详见上文「暂停与恢复备份」。
+- `anomaly_policy`：可选，异常处理策略，缺省或 `null` 视为 `pause`；取值必须是 `pause` / `local-only` / `off`（去除首尾空白后精确匹配），非法值在启动时报错并以退出码 `1` 结束。语义见上文「暂停与恢复备份」。
+- `auto_pause_on_anomaly`：**已由 `anomaly_policy` 取代，仅为向后兼容保留**。只有 `anomaly_policy` 缺省或为 `null` 时才读取它：`true`/缺省映射为 `pause`，`false` 映射为 `off`；必须是严格 JSON 布尔，字符串或数字报错退出。`safelyclone init` 生成的配置只写 `anomaly_policy`。
 - `offsite_mirror_url`：当前仓库的异地 bare Git 仓库地址。空字符串表示不启用异地复制。每个仓库都必须使用独立的目标地址。
 - `repositories`：需备份的仓库列表。`name` 用于本地目录名（全局不可重复），`url` 是源仓库地址。
 
@@ -236,7 +256,7 @@ chmod +x backup.sh
 
 任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
 
-源仓库为空（没有任何分支和 tag）时，该仓库记 `WARNING` 并跳过 snapshot、`git fsck` 与异地推送，不影响整轮退出码。这类仓库没有可备份的内容；若它是“首次备份前已被清空”造成的，脚本无法凭空恢复旧历史。若上一轮源仓库仍有 refs 而本轮被清空，则按 refs 骤减记 `ERROR`（见 `ref_drop_alert_ratio`），并在 `auto_pause_on_anomaly` 开启时自动暂停该仓库：此后各轮跳过它并返回 `0`，直到执行 `safelyclone resume <name>`。
+源仓库为空（没有任何分支和 tag）时，该仓库记 `WARNING` 并跳过 snapshot、`git fsck` 与异地推送，不影响整轮退出码。这类仓库没有可备份的内容；若它是“首次备份前已被清空”造成的，脚本无法凭空恢复旧历史。若上一轮源仓库仍有 refs 而本轮被清空，则按 refs 骤减记 `ERROR`（见 `ref_drop_alert_ratio`），并按 `anomaly_policy` 处理（`pause` 全暂停、`local-only` 只停异地推送、`off` 仅告警）：全暂停后各轮跳过它并返回 `0`，直到执行 `safelyclone resume <name>`。
 
 ### 子模块与 Git LFS
 

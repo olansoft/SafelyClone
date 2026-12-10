@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 __all__ = [
+    "ANOMALY_POLICIES",
     "Config",
     "ConfigError",
     "Repository",
@@ -23,6 +24,11 @@ __all__ = [
     "load_config",
     "resolve_config_path",
 ]
+
+POLICY_PAUSE = "pause"
+POLICY_LOCAL_ONLY = "local-only"
+POLICY_OFF = "off"
+ANOMALY_POLICIES = (POLICY_PAUSE, POLICY_LOCAL_ONLY, POLICY_OFF)
 
 _INT64_MIN = -(2**63)
 _INT64_MAX = 2**63 - 1
@@ -52,8 +58,8 @@ class Config:
     ref_drop_alert_ratio: int
     git_timeout: int
     repositories: tuple[Repository, ...]
-    # 缺省或 null 视为 True；见 config_from_raw 的严格 bool 校验
-    auto_pause_on_anomaly: bool = True
+    # 规范化后的异常处理策略：pause / local-only / off（见 _parse_anomaly_policy）
+    anomaly_policy: str = POLICY_PAUSE
 
     def find_repo(self, name: str) -> Repository | None:
         for repo in self.repositories:
@@ -138,6 +144,30 @@ def derive_repo_name(url: str) -> str:
     return segment.strip()
 
 
+def _parse_anomaly_policy(raw: dict[str, Any]) -> str:
+    """解析异常处理策略。
+
+    `anomaly_policy` 显式提供且非 null 时以其为准；否则回退旧字段
+    `auto_pause_on_anomaly`：true/缺省 → "pause"，false → "off"。
+    """
+    raw_policy = raw.get("anomaly_policy")
+    if raw_policy is not None:
+        policy = _text(raw_policy)
+        if policy not in ANOMALY_POLICIES:
+            raise ConfigError(
+                "config.json 中 anomaly_policy 必须是 pause / local-only / off 之一"
+                f"（实际: {policy or '空'}）"
+            )
+        return policy
+
+    raw_legacy = raw.get("auto_pause_on_anomaly")
+    if raw_legacy is None:
+        return POLICY_PAUSE
+    if not isinstance(raw_legacy, bool):
+        raise ConfigError("config.json 中 auto_pause_on_anomaly 必须是布尔值（true/false）")
+    return POLICY_PAUSE if raw_legacy else POLICY_OFF
+
+
 def config_from_raw(raw: Any) -> Config:
     """把已解析的 JSON 对象校验为 Config（load_config 与交互生成共用同一套规则）。"""
     if not isinstance(raw, dict):
@@ -165,13 +195,7 @@ def config_from_raw(raw: Any) -> Config:
     if git_timeout <= 0:
         raise ConfigError("config.json 中 git_timeout 必须是正整数（秒）")
 
-    raw_auto_pause = raw.get("auto_pause_on_anomaly")
-    if raw_auto_pause is None:
-        auto_pause_on_anomaly = True
-    elif isinstance(raw_auto_pause, bool):
-        auto_pause_on_anomaly = raw_auto_pause
-    else:
-        raise ConfigError("config.json 中 auto_pause_on_anomaly 必须是布尔值（true/false）")
+    anomaly_policy = _parse_anomaly_policy(raw)
 
     return Config(
         backup_root=backup_root,
@@ -180,7 +204,7 @@ def config_from_raw(raw: Any) -> Config:
         ref_drop_alert_ratio=ref_drop_alert_ratio,
         git_timeout=git_timeout,
         repositories=_parse_repositories(raw.get("repositories")),
-        auto_pause_on_anomaly=auto_pause_on_anomaly,
+        anomaly_policy=anomaly_policy,
     )
 
 

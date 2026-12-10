@@ -15,13 +15,26 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .config import Config, Repository
+from .config import POLICY_LOCAL_ONLY, POLICY_PAUSE, Config, Repository
+from .events import (
+    EVENT_FORCED_UPDATE,
+    EVENT_REF_DROP,
+    EVENT_UPSTREAM_EMPTY,
+    append_event,
+)
 from .git_ops import GitError, GitRunner, first_error, iter_lines
 from .inspector import inspect_repository, report_inspection
 from .lock import LockError, RunLock
-from .pause import REASON_REF_DROP, REASON_UPSTREAM_EMPTY, read_pause, write_pause
+from .pause import (
+    REASON_REF_DROP,
+    REASON_UPSTREAM_EMPTY,
+    SCOPE_ALL,
+    mark_offsite_paused,
+    read_pause,
+    write_pause,
+)
 
-__all__ = ["LOG_FILE_NAME", "UPSTREAM_STATE_FILE", "new_run_id", "run_backup"]
+__all__ = ["LOG_FILE_NAME", "UPSTREAM_STATE_FILE", "new_run_id", "run_backup", "save_protected_refs"]
 
 UPSTREAM_STATE_FILE = "safelyclone-upstream-refs.txt"
 LOG_FILE_NAME = "backup.log"
@@ -138,9 +151,10 @@ def _backup_repository(
     repo_path = repos_dir / f"{name}.git"
     run_id = new_run_id()
 
-    # 已暂停仓库：跳过全部 Git 操作；属预期状态，不置 had_errors
+    # 全暂停仓库：跳过全部 Git 操作；属预期状态，不置 had_errors。
+    # scope="offsite"（local-only）仍走完整本地流程，只在异地推送阶段跳过。
     pause_info = read_pause(config.backup_root, name)
-    if pause_info is not None:
+    if pause_info is not None and not pause_info.is_offsite_only:
         logger.warning(
             "%s : 仓库处于暂停状态（原因: %s, 时间: %s, 详情: %s），跳过本次备份；"
             "确认无误后请执行 safelyclone resume %s",
@@ -151,6 +165,7 @@ def _backup_repository(
             name,
         )
         return True
+    offsite_paused = pause_info is not None and pause_info.is_offsite_only
 
     logger.info("")
     logger.info("========== %s ==========", name)
@@ -171,15 +186,16 @@ def _backup_repository(
             return False
 
     # 固定本次 fetch 前的所有分支与 tag（去重：与最新保护轮次完全一致则跳过）
-    pinned = _pin_protected_refs(git, repo_path, run_id, logger, name)
-    if pinned is None:
+    saved = save_protected_refs(git, repo_path, run_id, logger, name)
+    if saved is None:
         return False
-    last_id, wrote_round = pinned
+    saved_count, clean_run_id = saved
+    last_round = None if saved_count else clean_run_id
 
-    # 拉取更新（不加 --prune，本地 refs 只增不减）
+    # 拉取更新（不加 --prune，本地 refs 只增不减）；LC_ALL=C 保证 forced update 可解析
     logger.info("fetch 开始")
     try:
-        proc = git.source(["-C", str(repo_path), "fetch", "--all"], url)
+        proc = git.source(["-C", str(repo_path), "fetch", "--all"], url, c_locale=True)
     except GitError as exc:
         logger.error("%s : fetch 失败：%s", name, exc)
         return False
@@ -188,11 +204,28 @@ def _backup_repository(
         return False
     logger.info("fetch 完成")
 
-    if not wrote_round and not _pin_after_fetch(git, repo_path, run_id, last_id, logger, name):
+    # 强推改写只记录事件与 WARNING，不触发 anomaly_policy、不置 had_errors
+    forced_refs = _parse_forced_updates(proc.stderr)
+    if forced_refs:
+        detail = f"上游强推改写（forced update）：{' '.join(forced_refs)}"
+        logger.warning("%s : 检测到上游强推改写（forced update）：%s", name, " ".join(forced_refs))
+        _record_event(
+            config,
+            name,
+            run_id=run_id,
+            clean_run_id=clean_run_id,
+            reason=EVENT_FORCED_UPDATE,
+            detail=detail,
+            logger=logger,
+        )
+
+    if saved_count == 0 and not _pin_after_fetch(git, repo_path, run_id, last_round, logger, name):
         return False
 
     # 源仓库状态探测（清空拦截 / 骤减告警）
-    probe_error, stop, skip_offsite = _probe_upstream(config, repo, git, repo_path, logger, run_id)
+    probe_error, stop, skip_offsite = _probe_upstream(
+        config, repo, git, repo_path, logger, run_id, clean_run_id
+    )
     had_error = probe_error
     if stop:
         return not had_error
@@ -239,9 +272,20 @@ def _backup_repository(
         return False
     logger.info("fsck 正常")
 
-    # 异地镜像同步（带防呆护栏）；refs 骤减自动暂停时跳过本轮推送（已在探测阶段记 WARNING）
+    # 异地镜像同步（带防呆护栏）
+    # skip_offsite：本轮探测到异常并已切到 pause / local-only（探测阶段已记 WARNING）
+    # offsite_paused：仓库已处于 local-only 状态（此前记录的 scope=offsite）
     if not skip_offsite:
-        if not repo.offsite_mirror_url:
+        if offsite_paused:
+            logger.warning(
+                "%s : 仓库处于 local-only 状态（原因: %s, 时间: %s），已跳过异地推送；"
+                "确认无误后请执行 safelyclone resume %s",
+                name,
+                pause_info.reason if pause_info else "",
+                pause_info.paused_at if pause_info else "",
+                name,
+            )
+        elif not repo.offsite_mirror_url:
             logger.warning("未配置 offsite_mirror_url，已跳过异地副本")
         elif not _sync_offsite(repo, git, repo_path, logger):
             return False
@@ -250,16 +294,22 @@ def _backup_repository(
     return not had_error
 
 
-def _pin_protected_refs(
+def save_protected_refs(
     git: GitRunner,
     repo_path: Path,
     run_id: str,
     logger: logging.Logger,
     name: str,
-) -> tuple[str | None, bool] | None:
-    """固定 fetch 前的 refs。
+) -> tuple[int, str | None] | None:
+    """固定 fetch 前的 refs，并给出可作恢复锚点的干净轮次。
 
-    返回 (最新已有保护轮次 id, 是否写入新轮次)；失败返回 None。
+    返回 ``(saved_count, effective_clean_run_id)``：
+
+    - 本轮新建了 ``refs/backup/<run_id>/`` → ``(n, run_id)``；
+    - 因与最新轮次完全一致而跳过 → ``(0, matched_last_run_id)``；
+    - 仓库此前尚无任何分支/tag → ``(0, None)``。
+
+    固定失败时返回 None（调用方记 ERROR 并结束该仓库）。
     """
     refs = _read_refs(git, repo_path, logger, name)
     if refs is None:
@@ -278,12 +328,14 @@ def _pin_protected_refs(
                 name,
                 last_id,
             )
-            return last_id, False
+            return 0, last_id
 
     if not _write_round(git, repo_path, run_id, current_map, head_object, logger, name):
         return None
+    if not current_map:
+        return 0, None
     logger.info("已固定 %d 个分支/tag ref: refs/backup/%s", len(current_map), run_id)
-    return last_id, True
+    return len(current_map), run_id
 
 
 def _pin_after_fetch(
@@ -455,17 +507,19 @@ def _probe_upstream(
     repo_path: Path,
     logger: logging.Logger,
     run_id: str,
+    clean_run_id: str | None,
 ) -> tuple[bool, bool, bool]:
-    """探测源仓库 refs 数量变化。
+    """探测源仓库 refs 数量变化，并按 ``anomaly_policy`` 处理异常。
 
     返回 (是否记 ERROR, 是否跳过该仓库后续步骤, 是否跳过本轮异地推送)。
     fetch 不传播上游删除，本地 mirror 的 refs 只增不减，因此每轮用 ls-remote
-    直接探测源仓库并与上一轮状态文件比较。auto_pause_on_anomaly 为 true 时，
-    清空/骤减会写入暂停状态并保留旧基线；为 false 时保持原有行为。
+    直接探测源仓库并与上一轮状态文件比较。检测到异常时总会写入一条事件到
+    ``state/<name>.events.jsonl``，锚定本轮 fetch 前的干净轮次。
     """
     name = repo.name
     url = repo.url
     state_file = repo_path / UPSTREAM_STATE_FILE
+    policy = config.anomaly_policy
 
     upstream_output = ""
     upstream_count = -1
@@ -483,29 +537,42 @@ def _probe_upstream(
 
     # 源仓库被清空：上一轮还有 refs，本轮为 0。跳过后续步骤，避免把"空"同步出去。
     if upstream_count == 0 and baseline_count > 0:
+        detail = f"源仓库 refs 数量骤减（上一轮 {baseline_count} 个，本轮 0 个）"
         logger.error(
             "%s : 源仓库 refs 数量骤减（上一轮 %d 个，本轮 0 个），源仓库可能已被清空；"
             "跳过 snapshot、fsck 与异地推送",
             name,
             baseline_count,
         )
-        if config.auto_pause_on_anomaly:
-            _auto_pause(
-                config,
-                name,
-                reason=REASON_UPSTREAM_EMPTY,
-                detail=f"源仓库 refs 数量骤减（上一轮 {baseline_count} 个，本轮 0 个）",
-                run_id=run_id,
-                logger=logger,
-            )
+        _record_event(
+            config,
+            name,
+            run_id=run_id,
+            clean_run_id=clean_run_id,
+            reason=EVENT_UPSTREAM_EMPTY,
+            detail=detail,
+            logger=logger,
+        )
+        if policy == POLICY_PAUSE:
+            _pause_state(config, name, reason=REASON_UPSTREAM_EMPTY, detail=detail, run_id=run_id, logger=logger)
             logger.warning("%s : 已自动标记为暂停，后续备份将跳过此仓库", name)
+        elif policy == POLICY_LOCAL_ONLY:
+            _offsite_state(config, name, reason=REASON_UPSTREAM_EMPTY, detail=detail, run_id=run_id, logger=logger)
+            logger.warning(
+                "%s : 已进入 local-only 模式（仅暂停异地推送），后续仍将继续本地拉取；"
+                "确认无误后请执行 safelyclone resume %s",
+                name,
+                name,
+            )
+            # 基线更新为本轮结果，避免后续每轮重复触发同一历史异常
+            _write_upstream_state(state_file, "", logger, name)
         else:
             _write_upstream_state(state_file, "", logger, name)
         return True, True, True
 
     had_error = False
     skip_offsite = False
-    auto_paused = False
+    preserve_baseline = False
     if config.ref_drop_alert_ratio > 0 and baseline_count > 0 and upstream_count >= 0:
         min_ref_count = (baseline_count * config.ref_drop_alert_ratio + 99) // 100
         if upstream_count < min_ref_count:
@@ -520,32 +587,44 @@ def _probe_upstream(
                 " ".join(vanished) if vanished else "（无）",
             )
             had_error = True
-            if config.auto_pause_on_anomaly:
-                _auto_pause(
-                    config,
-                    name,
-                    reason=REASON_REF_DROP,
-                    detail=(
-                        f"源仓库 refs 数量骤减（上一轮 {baseline_count} 个，本轮 {upstream_count} 个，"
-                        f"低于告警下限 {min_ref_count} 个）"
-                    ),
-                    run_id=run_id,
-                    logger=logger,
-                )
+            detail = (
+                f"上游 refs {baseline_count} -> {upstream_count}，"
+                f"消失: {' '.join(vanished) if vanished else '（无）'}"
+            )
+            _record_event(
+                config,
+                name,
+                run_id=run_id,
+                clean_run_id=clean_run_id,
+                reason=EVENT_REF_DROP,
+                detail=detail,
+                logger=logger,
+            )
+            if policy == POLICY_PAUSE:
+                _pause_state(config, name, reason=REASON_REF_DROP, detail=detail, run_id=run_id, logger=logger)
                 logger.warning(
                     "%s : 已自动标记为暂停，跳过异地推送且后续备份将跳过此仓库",
                     name,
                 )
                 skip_offsite = True
-                auto_paused = True
+                preserve_baseline = True
+            elif policy == POLICY_LOCAL_ONLY:
+                _offsite_state(config, name, reason=REASON_REF_DROP, detail=detail, run_id=run_id, logger=logger)
+                logger.warning(
+                    "%s : 已进入 local-only 模式（仅暂停异地推送），后续仍将继续本地拉取；"
+                    "确认无误后请执行 safelyclone resume %s",
+                    name,
+                    name,
+                )
+                skip_offsite = True
 
-    # 记录本轮源仓库状态（ls-remote 失败时保留旧文件；自动暂停时保留旧基线等确认）
-    if upstream_count >= 0 and not auto_paused:
+    # 记录本轮源仓库状态（ls-remote 失败时保留旧文件；pause 策略暂停时保留旧基线等确认）
+    if upstream_count >= 0 and not preserve_baseline:
         _write_upstream_state(state_file, upstream_output, logger, name)
     return had_error, False, skip_offsite
 
 
-def _auto_pause(
+def _pause_state(
     config: Config,
     name: str,
     *,
@@ -554,11 +633,76 @@ def _auto_pause(
     run_id: str,
     logger: logging.Logger,
 ) -> None:
-    """写入自动暂停状态；失败只记 ERROR（本轮已因异常置 had_errors）。"""
+    """写入全暂停状态（scope=all）；失败只记 ERROR（本轮已因异常置 had_errors）。"""
     try:
-        write_pause(config.backup_root, name, reason=reason, detail=detail, run_id=run_id)
+        write_pause(config.backup_root, name, reason=reason, detail=detail, run_id=run_id, scope=SCOPE_ALL)
     except OSError as exc:
         logger.error("%s : 无法写入暂停状态文件: %s", name, exc)
+
+
+def _offsite_state(
+    config: Config,
+    name: str,
+    *,
+    reason: str,
+    detail: str,
+    run_id: str,
+    logger: logging.Logger,
+) -> None:
+    """写入 local-only 状态（scope=offsite）；已存在全暂停时不降级。"""
+    try:
+        mark_offsite_paused(config.backup_root, name, reason=reason, detail=detail, run_id=run_id)
+    except OSError as exc:
+        logger.error("%s : 无法写入 local-only 状态文件: %s", name, exc)
+
+
+def _record_event(
+    config: Config,
+    name: str,
+    *,
+    run_id: str,
+    clean_run_id: str | None,
+    reason: str,
+    detail: str,
+    logger: logging.Logger,
+) -> None:
+    """追加一条异常事件；失败只记 ERROR，不打断当轮备份。"""
+    try:
+        append_event(
+            config.backup_root,
+            name,
+            run_id=run_id,
+            clean_run_id=clean_run_id,
+            reason=reason,
+            detail=detail,
+        )
+    except OSError as exc:
+        logger.error("%s : 无法追加异常事件: %s", name, exc)
+
+
+def _parse_forced_updates(stderr: str | None) -> list[str]:
+    """从 ``git fetch --all`` 的 stderr 中提取被强推改写的 ref（最多 5 个）。
+
+    依赖 LC_ALL=C（调用方注入）以免本地化输出干扰。典型行：
+
+         + 1a2b3c4...5d6e7f8 dev -> dev  (forced update)
+    """
+    refs: list[str] = []
+    for line in (stderr or "").splitlines():
+        if "(forced update)" not in line:
+            continue
+        text = line.split("(forced update)")[0].strip().lstrip("+-!* ").strip()
+        if "->" in text:
+            candidate = text.split("->")[-1].strip()
+        else:
+            tokens = text.split()
+            candidate = tokens[-1] if tokens else ""
+        candidate = candidate.strip().strip("'\"")
+        if candidate and candidate not in refs:
+            refs.append(candidate)
+        if len(refs) >= 5:
+            break
+    return refs
 
 
 def _read_upstream_state(path: Path) -> tuple[int, set[str]]:

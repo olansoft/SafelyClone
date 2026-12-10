@@ -16,6 +16,12 @@ SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `
 - `safelyclone pause <REPO>`（`--detail TEXT` 自定义原因）与 `safelyclone resume <REPO>`（默认删除 mirror 内的旧基线、使下一轮按当前源仓库状态重建，`--keep-baseline` 保留旧基线校验）。两者都不写 `backup.log`；对未暂停的仓库执行 `resume` 打印提示并以 `0` 返回。
 - `safelyclone list` 无参摘要新增 `STATUS` 列：`active` 或 `paused (<reason>)`。
 - 端到端测试新增交互式 `init`/`add`（含非法输入重试、覆盖保护与 `--force`、重名拦截）、`upstream_empty`/`ref_drop` 自动暂停与后续跳过、`resume` 重建基线、关闭自动暂停、首次 clone 前手动暂停等用例。
+- 异常处理策略 `anomaly_policy`（`pause` / `local-only` / `off`，默认 `pause`）取代布尔字段 `auto_pause_on_anomaly`（旧字段仍可读，`true`/缺省映射 `pause`、`false` 映射 `off`，仅在 `anomaly_policy` 缺省或为 `null` 时生效）。`local-only` 表示异常后本地继续保护 ref、`fetch`、snapshot 与 `git fsck`，只暂停异地推送，并把基线更新为本轮结果以免后续每轮重复触发同一历史异常；暂停状态文件新增 `scope`（`all` / `offsite`，旧文件缺省按 `all`）。
+- 异常事件日志 `state/<name>.events.jsonl`（UTF-8/LF 追加，每行 `timestamp` / `run_id` / `clean_run_id` / `reason` / `detail`）：`upstream_empty` 与 `ref_drop` 触发时记录，另从 `git fetch --all`（强制注入 `LC_ALL=C`）的 stderr 解析 `(forced update)` 记录 `forced_update` 事件；`forced_update` 只记事件与 `WARNING`，不触发策略、不置 `had_errors`。`save_protected_refs` 改为返回 `(saved_count, effective_clean_run_id)`，去重跳过时以匹配到的已有轮次作为锚点，无本地分支/tag 时为 `None`。
+- `safelyclone list <REPO>` 新增 `NOTE` 列与异常分界线（穿插在 `clean_run_id` 行之上、`run_id` 更新的轮次之下；`-n/--limit` 截断时只渲染窗口内事件；损坏事件行跳过并警告）。摘要表 `STATUS` 列区分 `paused (<reason>)` 与 `local-only (<reason>)`。
+- `safelyclone restore --before-last-anomaly`：自动定位最近一次异常前的干净轮次恢复，与 `--run-id`、`--from-offsite` 互斥。
+- `safelyclone pause --scope {all,offsite}`；`init` 交互第 6 步改为询问 `anomaly_policy`，非交互新增 `--anomaly-policy {pause,local-only,off}`（`--no-auto-pause` 保留为 `off` 的兼容别名），生成的配置不再写旧字段。
+- 端到端测试补充 `anomaly_policy` 兼容解析与非法值拦截、`local-only` 完整闭环、强制改写事件与 `clean_run_id` 锚定、`--before-last-anomaly` 恢复与互斥校验、旧 `pause.json` 无 `scope` 兼容、`pause --scope offsite` 等用例。
 - 端到端测试 `tests/test_e2e.py`：用本地 `file://` 裸仓库模拟上游与异地，离线覆盖配置校验、保护轮次去重、强制推送后的恢复、源端清空与 refs 骤减告警、异地防呆护栏与异地恢复、子模块/Git LFS 检测、运行锁与快照过期清理。
 
 ### Changed

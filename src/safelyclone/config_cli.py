@@ -15,7 +15,7 @@ import tempfile
 from pathlib import Path
 from typing import Callable
 
-from .config import ConfigError, config_from_raw, derive_repo_name
+from .config import ANOMALY_POLICIES, POLICY_OFF, POLICY_PAUSE, ConfigError, config_from_raw, derive_repo_name
 
 __all__ = ["atomic_write_json", "run_add", "run_init"]
 
@@ -126,6 +126,19 @@ def _ask_yes_no(prompter: _Prompter, prompt: str, default: bool) -> bool:
         prompter.say("错误: 请输入 y 或 n")
 
 
+def _ask_policy(prompter: _Prompter, default: str = POLICY_PAUSE) -> str:
+    prompt = "异常处理策略 anomaly_policy [pause/local-only/off] (默认 pause): "
+    while True:
+        raw = prompter.ask(prompt).strip()
+        if not raw:
+            return default
+        if raw in ANOMALY_POLICIES:
+            return raw
+        prompter.say(
+            f"错误: anomaly_policy 必须是 pause / local-only / off 之一（实际输入: {raw}），请重新输入"
+        )
+
+
 def _ask_repo_name(prompter: _Prompter, url: str, taken: set[str]) -> str:
     derived = derive_repo_name(url)
     prompt = f"仓库 name（默认 {derived}）: " if derived else "仓库 name（必填）: "
@@ -162,7 +175,7 @@ def _collect_interactive(prompter: _Prompter) -> dict[str, object]:
         prompter, "ref_drop_alert_ratio（默认 50，0 表示关闭）: ", 50, "ref_drop_alert_ratio"
     )
     git_timeout = _ask_int(prompter, "git_timeout（默认 600，正整数秒）: ", 600, "git_timeout")
-    auto_pause = _ask_yes_no(prompter, "auto_pause_on_anomaly [Y/n]（默认 Y）: ", True)
+    anomaly_policy = _ask_policy(prompter)
 
     repositories: list[dict[str, str]] = []
     taken: set[str] = set()
@@ -179,7 +192,7 @@ def _collect_interactive(prompter: _Prompter) -> dict[str, object]:
         "snapshot_keep_days": snapshot_keep_days,
         "ref_drop_alert_ratio": ref_drop_alert_ratio,
         "git_timeout": git_timeout,
-        "auto_pause_on_anomaly": auto_pause,
+        "anomaly_policy": anomaly_policy,
         "repositories": repositories,
     }
 
@@ -209,6 +222,18 @@ def _parse_repo_arg(item: str) -> dict[str, str]:
     return _repo_dict(name, url, offsite)
 
 
+def _resolve_policy(anomaly_policy: str | None, no_auto_pause: bool) -> str:
+    """--anomaly-policy 优先；兼容别名 --no-auto-pause 等价于 --anomaly-policy off。"""
+    if anomaly_policy is not None and str(anomaly_policy).strip():
+        policy = str(anomaly_policy).strip()
+        if policy not in ANOMALY_POLICIES:
+            raise ConfigError(
+                f"--anomaly-policy 必须是 pause / local-only / off 之一（实际: {policy}）"
+            )
+        return policy
+    return POLICY_OFF if no_auto_pause else POLICY_PAUSE
+
+
 def _build_non_interactive(
     *,
     backup_root: str | None,
@@ -216,7 +241,8 @@ def _build_non_interactive(
     snapshot_keep_days: str | None,
     ref_drop_alert_ratio: str | None,
     git_timeout: str | None,
-    no_auto_pause: bool,
+    anomaly_policy: str | None = None,
+    no_auto_pause: bool = False,
     repos_arg: list[str] | None,
 ) -> dict[str, object]:
     if backup_root is None or not str(backup_root).strip():
@@ -229,7 +255,7 @@ def _build_non_interactive(
         "snapshot_keep_days": _parse_optional_int(snapshot_keep_days, 30, "snapshot_keep_days"),
         "ref_drop_alert_ratio": _parse_optional_int(ref_drop_alert_ratio, 50, "ref_drop_alert_ratio"),
         "git_timeout": _parse_optional_int(git_timeout, 600, "git_timeout"),
-        "auto_pause_on_anomaly": not no_auto_pause,
+        "anomaly_policy": _resolve_policy(anomaly_policy, no_auto_pause),
         "repositories": [_parse_repo_arg(item) for item in repos_arg],
     }
 
@@ -247,6 +273,7 @@ def run_init(
     snapshot_keep_days: str | None = None,
     ref_drop_alert_ratio: str | None = None,
     git_timeout: str | None = None,
+    anomaly_policy: str | None = None,
     no_auto_pause: bool = False,
     repos_arg: list[str] | None = None,
     input_fn: Callable[[str], str] | None = None,
@@ -284,6 +311,7 @@ def run_init(
                 snapshot_keep_days=snapshot_keep_days,
                 ref_drop_alert_ratio=ref_drop_alert_ratio,
                 git_timeout=git_timeout,
+                anomaly_policy=anomaly_policy,
                 no_auto_pause=no_auto_pause,
                 repos_arg=repos_arg,
             )

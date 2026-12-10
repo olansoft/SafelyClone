@@ -132,7 +132,13 @@ def _build_parser() -> argparse.ArgumentParser:
     restore_parser = subparsers.add_parser("restore", parents=[common], help="从保护轮次恢复")
     restore_parser.add_argument("repo", metavar="REPO", help="仓库名")
     restore_parser.add_argument("-o", "--out", required=True, metavar="DEST", help="输出目标路径（必须不存在或为空目录）")
-    restore_parser.add_argument("--run-id", metavar="ID", help="指定保护轮次；缺省取最新一轮")
+    restore_group = restore_parser.add_mutually_exclusive_group()
+    restore_group.add_argument("--run-id", metavar="ID", help="指定保护轮次；缺省取最新一轮")
+    restore_group.add_argument(
+        "--before-last-anomaly",
+        action="store_true",
+        help="恢复到最近一次异常前最后干净轮次（读取 state/<name>.events.jsonl）",
+    )
     restore_parser.add_argument("--mode", choices=("worktree", "bare"), default="worktree", help="输出形态")
     restore_parser.add_argument("--from-offsite", action="store_true", help="从异地镜像恢复")
 
@@ -144,7 +150,18 @@ def _build_parser() -> argparse.ArgumentParser:
     init_parser.add_argument("--snapshot-keep-days", metavar="N", help="snapshot 保留天数（可选）")
     init_parser.add_argument("--ref-drop-alert-ratio", metavar="N", help="refs 骤减告警阈值百分比（可选）")
     init_parser.add_argument("--git-timeout", metavar="N", help="Git 网络命令超时秒数（可选）")
-    init_parser.add_argument("--no-auto-pause", action="store_true", help="关闭源仓库异常自动暂停")
+    init_parser.add_argument(
+        "--anomaly-policy",
+        choices=("pause", "local-only", "off"),
+        default=None,
+        metavar="POLICY",
+        help="异常处理策略：pause（默认）/ local-only / off",
+    )
+    init_parser.add_argument(
+        "--no-auto-pause",
+        action="store_true",
+        help="兼容别名，等价于 --anomaly-policy off",
+    )
     init_parser.add_argument("--repo", action="append", metavar="NAME=URL[|OFFSITE_URL]", help="仓库（非交互必填，可重复）")
 
     add_parser = subparsers.add_parser("add", parents=[common], help="向已有 config.json 追加单个仓库")
@@ -156,6 +173,12 @@ def _build_parser() -> argparse.ArgumentParser:
     pause_parser = subparsers.add_parser("pause", parents=[common], help="手动暂停仓库的备份")
     pause_parser.add_argument("repo", metavar="REPO", help="仓库名")
     pause_parser.add_argument("--detail", metavar="TEXT", help="暂停原因说明（默认：手动暂停）")
+    pause_parser.add_argument(
+        "--scope",
+        choices=("all", "offsite"),
+        default="all",
+        help="暂停范围：all（整仓暂停，默认）/ offsite（local-only，仅暂停异地推送）",
+    )
 
     resume_parser = subparsers.add_parser("resume", parents=[common], help="恢复已暂停仓库的备份")
     resume_parser.add_argument("repo", metavar="REPO", help="仓库名")
@@ -214,6 +237,7 @@ def _run_init(args: argparse.Namespace) -> int:
         snapshot_keep_days=args.snapshot_keep_days,
         ref_drop_alert_ratio=args.ref_drop_alert_ratio,
         git_timeout=args.git_timeout,
+        anomaly_policy=args.anomaly_policy,
         no_auto_pause=bool(args.no_auto_pause),
         repos_arg=list(args.repo or []),
     )
@@ -233,7 +257,7 @@ def _run_add(args: argparse.Namespace) -> int:
 
 
 def _run_pause(config: Config, args: argparse.Namespace) -> int:
-    from .pause import REASON_MANUAL, is_paused, write_pause
+    from .pause import REASON_MANUAL, SCOPE_OFFSITE, is_paused, write_pause
 
     repo = config.find_repo(args.repo)
     if repo is None:
@@ -241,17 +265,26 @@ def _run_pause(config: Config, args: argparse.Namespace) -> int:
         return EXIT_ERROR
 
     detail = args.detail.strip() if args.detail and args.detail.strip() else "手动暂停"
+    scope = SCOPE_OFFSITE if args.scope == "offsite" else "all"
     already = is_paused(config.backup_root, repo.name)
     try:
-        write_pause(config.backup_root, repo.name, reason=REASON_MANUAL, detail=detail, run_id=None)
+        write_pause(
+            config.backup_root,
+            repo.name,
+            reason=REASON_MANUAL,
+            detail=detail,
+            run_id=None,
+            scope=scope,
+        )
     except OSError as exc:
         print(f"错误: 无法写入暂停状态: {exc}", file=sys.stderr)
         return EXIT_ERROR
 
+    mode = "local-only（仅暂停异地推送）" if scope == SCOPE_OFFSITE else "全暂停"
     if already:
-        print(f"{repo.name} 已处于暂停状态，已更新暂停信息（{detail}）")
+        print(f"{repo.name} 已处于暂停状态，已更新暂停信息（{detail}，{mode}）")
     else:
-        print(f"{repo.name} 已暂停（{detail}）")
+        print(f"{repo.name} 已暂停（{detail}，{mode}）")
     return EXIT_OK
 
 
@@ -293,6 +326,7 @@ def _run_restore(config: Config, args: argparse.Namespace) -> int:
         run_id=args.run_id,
         mode=args.mode,
         from_offsite=args.from_offsite,
+        before_last_anomaly=bool(getattr(args, "before_last_anomaly", False)),
         logger=create_console_logger(),
     )
 

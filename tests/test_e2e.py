@@ -140,6 +140,14 @@ class SafelyCloneTestCase(unittest.TestCase):
     def read_pause(self, name: str = REPO_NAME) -> dict:
         return json.loads(self.pause_path(name).read_text(encoding="utf-8"))
 
+    def events_path(self, name: str = REPO_NAME) -> Path:
+        return self.backup_root / "state" / f"{name}.events.jsonl"
+
+    def read_events(self, name: str = REPO_NAME) -> list[dict]:
+        path = self.events_path(name)
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
     def base_config(self, **overrides) -> dict:
         config = {
@@ -255,22 +263,36 @@ class ConfigValidationTests(SafelyCloneTestCase):
                 self.assertEqual(code, 1)
                 self.assertIn("ref_drop_alert_ratio", output)
 
-    def test_auto_pause_on_anomaly_must_be_strict_bool(self):
+    def test_auto_pause_on_anomaly_legacy_must_be_strict_bool(self):
         for bad in ("true", 1, 0, "False"):
             with self.subTest(value=bad):
                 code, output = self.run_with_config(self.base_config(auto_pause_on_anomaly=bad))
                 self.assertEqual(code, 1)
                 self.assertIn("auto_pause_on_anomaly", output)
 
-    def test_auto_pause_on_anomaly_defaults_to_true(self):
-        for raw, expected in (
-            ({}, True),
-            ({"auto_pause_on_anomaly": None}, True),
-            ({"auto_pause_on_anomaly": False}, False),
-        ):
+    def test_anomaly_policy_defaults_and_legacy_mapping(self):
+        cases = [
+            ({}, "pause"),
+            ({"anomaly_policy": None}, "pause"),
+            ({"auto_pause_on_anomaly": None}, "pause"),
+            ({"auto_pause_on_anomaly": True}, "pause"),
+            ({"auto_pause_on_anomaly": False}, "off"),
+            ({"anomaly_policy": "local-only"}, "local-only"),
+            ({"anomaly_policy": " off "}, "off"),
+            # anomaly_policy 显式提供时覆盖旧字段
+            ({"anomaly_policy": "local-only", "auto_pause_on_anomaly": False}, "local-only"),
+        ]
+        for raw, expected in cases:
             with self.subTest(raw=raw):
                 self.config_path.write_text(json.dumps(self.base_config(**raw)), encoding="utf-8")
-                self.assertIs(load_config(self.config_path).auto_pause_on_anomaly, expected)
+                self.assertEqual(load_config(self.config_path).anomaly_policy, expected)
+
+    def test_invalid_anomaly_policy_is_rejected(self):
+        for bad in ("Pause", "local_only", "paused", "", 1, True, ["pause"]):
+            with self.subTest(value=bad):
+                code, output = self.run_with_config(self.base_config(anomaly_policy=bad))
+                self.assertEqual(code, 1)
+                self.assertIn("anomaly_policy", output)
 
     def test_numeric_strings_and_defaults_are_accepted(self):
         self.config_path.write_text(
@@ -642,7 +664,7 @@ class ConfigCliTests(SafelyCloneTestCase):
                 "200",  # ref_drop_alert_ratio 非法 → 重试
                 "50",
                 "",  # git_timeout 默认 600
-                "",  # auto_pause_on_anomaly 默认 Y
+                "",  # anomaly_policy 默认 pause
                 self.upstream.as_uri(),  # url（upstream.git → name 推导为 upstream）
                 "",  # name 采纳推导值
                 "",  # offsite 跳过
@@ -663,7 +685,8 @@ class ConfigCliTests(SafelyCloneTestCase):
         self.assertEqual(data["snapshot_keep_days"], 30)
         self.assertEqual(data["ref_drop_alert_ratio"], 50)
         self.assertEqual(data["git_timeout"], 600)
-        self.assertIs(data["auto_pause_on_anomaly"], True)
+        self.assertEqual(data["anomaly_policy"], "pause")
+        self.assertNotIn("auto_pause_on_anomaly", data)
         self.assertEqual(
             data["repositories"],
             [{"name": "upstream", "url": self.upstream.as_uri(), "offsite_mirror_url": ""}],
@@ -731,6 +754,79 @@ class ConfigCliTests(SafelyCloneTestCase):
         code, _, err = self.run_cli("-c", missing, "add", "--url", self.upstream.as_uri())
         self.assertEqual(code, 1)
         self.assertIn("init", err)
+
+    def test_init_non_interactive_policy_flags(self):
+        target = self.root / "policy.json"
+        code, _, err = self.run_cli(
+            "-c", target, "init", "--non-interactive",
+            "--backup-root", str(self.backup_root),
+            "--repo", f"demo={self.upstream.as_uri()}",
+            "--anomaly-policy", "local-only",
+        )
+        self.assertEqual(code, 0, err)
+        data = json.loads(target.read_text(encoding="utf-8"))
+        self.assertEqual(data["anomaly_policy"], "local-only")
+        self.assertNotIn("auto_pause_on_anomaly", data)
+
+        # --no-auto-pause 作为兼容别名等价于 off
+        target2 = self.root / "alias.json"
+        code, _, err = self.run_cli(
+            "-c", target2, "init", "--non-interactive",
+            "--backup-root", str(self.backup_root),
+            "--repo", f"demo={self.upstream.as_uri()}",
+            "--no-auto-pause",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(target2.read_text(encoding="utf-8"))["anomaly_policy"], "off")
+
+    def test_interactive_init_asks_anomaly_policy_with_retry(self):
+        target = self.root / "policy-interactive.json"
+        stdin = "\n".join(
+            [
+                str(self.backup_root),
+                "",
+                "",
+                "",
+                "",
+                "bogus",  # 非法策略 → 重问
+                "local-only",
+                self.upstream.as_uri(),
+                "",
+                "",
+                "n",
+                "",
+            ]
+        ) + "\n"
+        code, out, err = self.run_cli_stdin(stdin, "-c", target, "init")
+        self.assertEqual(code, 0, err)
+        self.assertIn("anomaly_policy", out)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8"))["anomaly_policy"], "local-only")
+
+
+class PauseScopeCompatTests(SafelyCloneTestCase):
+    def test_legacy_pause_file_without_scope_is_treated_as_all(self):
+        self.write_config()
+        self.pause_path().parent.mkdir(parents=True, exist_ok=True)
+        self.pause_path().write_text(
+            json.dumps(
+                {
+                    "paused_at": "2026-12-10T10:00:00+08:00",
+                    "reason": "ref_drop",
+                    "detail": "旧版本写出的状态文件",
+                    "run_id": "20261210-100000-000",
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, out, err = self.run_cli("-c", self.config_path, "list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("paused (ref_drop)", out)
+        self.assertNotIn("local-only", out)
+
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.mirror_path().exists())
+
 
 class AutoPauseTests(SafelyCloneTestCase):
     def _seed_branches(self, *branches: str) -> None:
@@ -859,6 +955,228 @@ class AutoPauseTests(SafelyCloneTestCase):
         code, out, err = self.run_cli("-c", self.config_path, "resume", REPO_NAME)
         self.assertEqual(code, 0, err)
         self.assertIn("未处于暂停状态", out)
+
+
+class LocalOnlyPolicyTests(SafelyCloneTestCase):
+    """anomaly_policy="local-only"：本地继续拉取，只停异地推送。"""
+
+    def _seed_branches(self, *branches: str) -> None:
+        self.commit("README.md", "hello\n", "init")
+        self.push()
+        for branch in branches:
+            self.git("-C", str(self.work), "branch", branch)
+            self.git("-C", str(self.work), "push", "origin", branch)
+
+    def test_local_only_full_cycle(self):
+        self._seed_branches("b1", "b2", "b3")
+        self.write_offsite_config(ref_drop_alert_ratio=50, anomaly_policy="local-only")
+        self.assertEqual(self.backup()[0], 0)
+        offsite_before = self.git("ls-remote", str(self.offsite)).stdout
+        self.assertTrue(offsite_before.strip())
+
+        # 上游 4 分支删掉 3 个 → 第 1 轮：ERROR + scope=offsite + 事件 + 跳过异地推送
+        for branch in ("b1", "b2", "b3"):
+            self.git("-C", str(self.upstream), "update-ref", "-d", f"refs/heads/{branch}")
+
+        code, _, _ = self.backup()
+        self.assertEqual(code, 1)
+        pause = self.read_pause()
+        self.assertEqual(pause["scope"], "offsite")
+        self.assertEqual(pause["reason"], "ref_drop")
+        events = self.read_events()
+        self.assertEqual([event["reason"] for event in events], ["ref_drop"])
+        self.assertTrue(events[0]["clean_run_id"])
+        self.assertEqual(self.git("ls-remote", str(self.offsite)).stdout, offsite_before)
+        self.assertIn("已进入 local-only 模式", self.log_text())
+
+        # 上游继续新增提交 → 第 2 轮：返回 0，本地拉到新内容，异地仍停在异常前
+        self.commit("after-rdrop.txt", "new\n", "after ref drop")
+        self.push()
+        rounds_before = self.local_round_ids()
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertIn("local-only 状态", self.log_text())
+        self.assertGreater(len(self.local_round_ids()), len(rounds_before))
+        self.assertEqual(self.git("ls-remote", str(self.offsite)).stdout, offsite_before)
+        head = self.git("-C", str(self.mirror_path()), "rev-parse", "refs/heads/main").stdout.strip()
+        self.assertEqual(
+            self.git("-C", str(self.mirror_path()), "cat-file", "-p", f"{head}:after-rdrop.txt").stdout,
+            "new\n",
+        )
+
+        code, out, err = self.run_cli("-c", self.config_path, "list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("local-only (ref_drop)", out)
+
+        # resume 后第 3 轮：正常同步异地，状态恢复 active
+        code, _, err = self.run_cli("-c", self.config_path, "resume", REPO_NAME)
+        self.assertEqual(code, 0, err)
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertNotEqual(self.git("ls-remote", str(self.offsite)).stdout, offsite_before)
+        code, out, err = self.run_cli("-c", self.config_path, "list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("active", out)
+        self.assertNotIn("local-only", out)
+
+    def test_local_only_upstream_empty_still_skips_snapshot(self):
+        self.seed_upstream()
+        self.write_offsite_config(anomaly_policy="local-only")
+        self.assertEqual(self.backup()[0], 0)
+        snapshots_before = self.snapshot_files()
+
+        refs = self.git("-C", str(self.upstream), "for-each-ref", "--format=%(refname)").stdout.split()
+        for ref in refs:
+            self.git("-C", str(self.upstream), "update-ref", "-d", ref)
+
+        code, _, _ = self.backup()
+        self.assertEqual(code, 1)
+        self.assertEqual(self.read_pause()["scope"], "offsite")
+        self.assertEqual(self.read_events()[-1]["reason"], "upstream_empty")
+        self.assertEqual(self.snapshot_files(), snapshots_before)
+
+    def test_manual_pause_with_offsite_scope_keeps_local_backup(self):
+        self.seed_upstream()
+        self.write_offsite_config()
+        self.assertEqual(self.backup()[0], 0)
+        offsite_before = self.git("ls-remote", str(self.offsite)).stdout
+
+        code, out, err = self.run_cli("-c", self.config_path, "pause", REPO_NAME, "--scope", "offsite")
+        self.assertEqual(code, 0, err)
+        self.assertIn("local-only", out)
+        self.assertEqual(self.read_pause()["scope"], "offsite")
+
+        self.commit("second.txt", "second\n", "second")
+        self.push()
+        rounds_before = self.local_round_ids()
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertGreater(len(self.local_round_ids()), len(rounds_before))
+        self.assertEqual(self.git("ls-remote", str(self.offsite)).stdout, offsite_before)
+
+        code, out, err = self.run_cli("-c", self.config_path, "list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("local-only (manual)", out)
+
+
+class AnomalyEventTests(SafelyCloneTestCase):
+    """强制改写事件、clean_run_id 锚定与语义化恢复。"""
+
+    def _first_round_id(self) -> str:
+        return self.local_round_ids()[0]
+
+    def test_forced_update_event_and_restore_before_last_anomaly(self):
+        self.seed_upstream()
+        self.commit("important.txt", "precious content\n", "add important file")
+        self.push()
+        self.write_config()
+        self.assertEqual(self.backup()[0], 0)
+        clean_id = self._first_round_id()
+
+        # 上游无变更再跑一轮：去重，不生成新轮次
+        self.assertEqual(self.backup()[0], 0)
+        self.assertEqual(len(self.local_round_ids()), 1)
+        self.assertFalse(self.events_path().exists())
+
+        # 上游 reset --hard 强推改写历史
+        self.git("-C", str(self.work), "reset", "--hard", "HEAD~1")
+        self.commit("important.txt", "rewritten history\n", "rewritten")
+        self.push(force=True)
+
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)  # forced_update 不置错误
+        events = self.read_events()
+        self.assertEqual([event["reason"] for event in events], ["forced_update"])
+        self.assertEqual(events[0]["clean_run_id"], clean_id)
+        self.assertIn("检测到上游强推改写", self.log_text())
+
+        code, out, err = self.run_cli("-c", self.config_path, "list", REPO_NAME)
+        self.assertEqual(code, 0, err)
+        self.assertIn("ANOMALY: forced_update", out)
+        self.assertIn("异常前最后干净轮次", out)
+        self.assertIn("NOTE", out)
+
+        out_dir = self.root / "before-anomaly"
+        code, out, err = self.run_cli(
+            "-c", self.config_path, "restore", REPO_NAME, "--before-last-anomaly", "-o", str(out_dir)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(clean_id, out)
+        self.assertIn("forced_update", out)
+        self.assertEqual((out_dir / "important.txt").read_text(encoding="utf-8"), "precious content\n")
+
+    def test_restore_mutual_exclusions_and_missing_events(self):
+        self.seed_upstream()
+        self.write_config()
+        self.assertEqual(self.backup()[0], 0)
+
+        # 没有事件文件时 --before-last-anomaly 报错退出 1
+        code, _, err = self.run_cli(
+            "-c", self.config_path, "restore", REPO_NAME, "--before-last-anomaly", "-o", str(self.root / "noev")
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("异常事件", err)
+
+        # 与 --run-id 互斥：argparse 直接退出
+        with self.assertRaises(SystemExit) as caught:
+            self.run_cli(
+                "-c",
+                self.config_path,
+                "restore",
+                REPO_NAME,
+                "--before-last-anomaly",
+                "--run-id",
+                self._first_round_id(),
+                "-o",
+                str(self.root / "mutex"),
+            )
+        self.assertEqual(caught.exception.code, 2)
+
+        # 与 --from-offsite 互斥：显式报错
+        code, _, err = self.run_cli(
+            "-c",
+            self.config_path,
+            "restore",
+            REPO_NAME,
+            "--before-last-anomaly",
+            "--from-offsite",
+            "-o",
+            str(self.root / "mutex2"),
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("--from-offsite", err)
+
+    def test_list_skips_events_older_than_window_and_tolerates_corrupt_lines(self):
+        self.commit("README.md", "hello\n", "init")
+        self.push()
+        self.write_config()
+        self.assertEqual(self.backup()[0], 0)
+
+        # 手工写入一条早于窗口的事件与一条损坏行
+        self.events_path().parent.mkdir(parents=True, exist_ok=True)
+        self.events_path().write_text(
+            json.dumps(
+                {
+                    "timestamp": "2020-01-01T00:00:00+08:00",
+                    "run_id": "20000101-000000-000",
+                    "clean_run_id": self._first_round_id(),
+                    "reason": "ref_drop",
+                    "detail": "history",
+                }
+            )
+            + "\n"
+            + "{not json\n",
+            encoding="utf-8",
+        )
+
+        self.commit("second.txt", "second\n", "second")
+        self.push()
+        self.assertEqual(self.backup()[0], 0)
+
+        code, out, err = self.run_cli("-c", self.config_path, "list", REPO_NAME, "-n", "1")
+        self.assertEqual(code, 0, err)
+        self.assertIn("损坏的异常事件行", err)
+        self.assertNotIn("ANOMALY", out)
 
 
 if __name__ == "__main__":
