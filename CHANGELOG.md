@@ -4,6 +4,8 @@ SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-11
+
 ### Added
 
 - 跨平台 Python CLI `safelyclone`（Python 3.10+ 标准库，零第三方依赖），同时替代 `backup.sh` 与 `backup.ps1`：子命令 `backup`（备份）、`list`（查询保护轮次）、`restore`（恢复到工作区或裸仓库）。`config.json` 格式、目录结构（`repos/`、`snapshots/`、`logs/`）、保护 ref 命名空间 `refs/backup/<run-id>/` 与状态文件 `safelyclone-upstream-refs.txt` 与旧脚本 100% 兼容。
