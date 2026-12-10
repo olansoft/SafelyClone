@@ -9,6 +9,8 @@
 
   "git_timeout": 600,
 
+  "auto_pause_on_anomaly": true,
+
   "repositories": [
     {
       "name": "my-project",

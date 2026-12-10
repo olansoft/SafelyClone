@@ -16,6 +16,7 @@ from typing import Iterable, Sequence
 from .config import Config, Repository
 from .git_ops import GitRunner, first_error
 from .inspector import inspect_repository, report_inspection
+from .pause import status_label
 
 __all__ = ["RestoreError", "run_list", "run_restore"]
 
@@ -131,9 +132,10 @@ def _print_summary(config: Config, git: GitRunner) -> None:
                 str(len(ids)),
                 ids[-1] if ids else "-",
                 repo.offsite_mirror_url or "-",
+                status_label(config.backup_root, repo.name),
             ]
         )
-    print(_render_table(["NAME", "LOCAL_EXISTS", "ROUNDS", "LATEST_RUN_ID", "OFFSITE"], rows))
+    print(_render_table(["NAME", "LOCAL_EXISTS", "ROUNDS", "LATEST_RUN_ID", "OFFSITE", "STATUS"], rows))
 
 
 def run_list(

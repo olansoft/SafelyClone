@@ -4,7 +4,7 @@ SafelyClone 是一个 Git 仓库备份工具：按一份配置把多个远程仓
 
 同一套工具有三种实现，读取同一份 `config.json`：
 
-- `safelyclone` — Python 3.10+ 的跨平台 CLI（Linux / macOS / Windows），当前实现，提供备份、保护轮次查询与恢复
+- `safelyclone` — Python 3.10+ 的跨平台 CLI（Linux / macOS / Windows），当前实现，提供配置生成（`init` / `add`）、备份、暂停与恢复（`pause` / `resume`）、保护轮次查询与恢复
 - `backup.ps1` — Windows（PowerShell 5 / 7），旧实现，只提供备份
 - `backup.sh` — Linux（bash ≥ 4.4），旧实现，只提供备份
 
@@ -30,6 +30,20 @@ PYTHONPATH=src python -m safelyclone --help
 
 配置文件查找顺序：`-c/--config PATH` → `./config.json` → 可执行入口同目录的 `config.json`。
 
+### 生成与追加配置（init / add）
+
+```bash
+safelyclone init                                   # 在 ./config.json 交互式生成新配置
+safelyclone -c ~/my-config.json init --force       # 覆盖已有配置文件（跳过询问）
+safelyclone add                                    # 交互式向已有 config.json 追加一个仓库
+safelyclone add --url https://github.com/you/repo  # 非交互追加；仓库名从 URL 末段自动推导
+```
+
+- `init` 默认交互式逐项询问 `backup_root`、`git_proxy`（可选）、`snapshot_keep_days`（默认 `30`）、`ref_drop_alert_ratio`（默认 `50`）、`git_timeout`（默认 `600`）、`auto_pause_on_anomaly`（默认开启），随后循环录入仓库（仓库名缺省从 URL 末段推导）；输入非法时打印具体错误并重新提示当前项。全部输入后打印 JSON 预览并询问确认，确认后原子写入（同目录临时文件 + 替换，UTF-8、`indent=2`、末尾 LF）。目标文件已存在时默认不覆盖（回车/`N` 取消，退出码 `0`）；`--force` 跳过询问直接覆盖。
+- 脚本/测试可用非交互参数：`init --non-interactive --backup-root PATH [--git-proxy URL] [--snapshot-keep-days N] [--ref-drop-alert-ratio N] [--git-timeout N] [--no-auto-pause] --repo NAME=URL[|OFFSITE_URL]`（`--repo` 可重复，至少一个）；非交互且文件已存在、未加 `--force` 时直接报错（退出码 `1`）。
+- `add` 默认交互式提示 `url`、`name`（自动从 URL 推导，校验不重名）、`offsite_mirror_url`（可选），确认后原子写回；同时提供 `--url` 时进入非交互模式（`--name`、`--offsite` 可选）。配置文件不存在时报错并提示先执行 `safelyclone init`。
+- 交互过程中按 Ctrl-C 或输入结束（EOF）时不写入任何文件，退出码为 `1`。
+
 ### 备份
 
 ```bash
@@ -43,13 +57,25 @@ safelyclone backup -q                     # 不在终端输出普通进度日志
 ### 查询保护轮次
 
 ```bash
-safelyclone list                          # 全部仓库摘要：NAME / LOCAL_EXISTS / ROUNDS / LATEST_RUN_ID / OFFSITE
+safelyclone list                          # 全部仓库摘要：NAME / LOCAL_EXISTS / ROUNDS / LATEST_RUN_ID / OFFSITE / STATUS
 safelyclone list my-project               # 该仓库的保护轮次，按 run_id 倒序
 safelyclone list my-project -n 0          # 不限制条数（默认 20）
 safelyclone list my-project --from-offsite  # 改为查询异地镜像的轮次
 ```
 
-轮次列表的列为 `RUN_ID`、`BRANCHES`、`TAGS`、`DEFAULT_HEAD`（`<短哈希> (<日期>) <提交标题>`）；`--from-offsite` 模式下 `DEFAULT_HEAD` 只显示短哈希，不拉取提交信息。`list` 不写 `backup.log`。
+轮次列表的列为 `RUN_ID`、`BRANCHES`、`TAGS`、`DEFAULT_HEAD`（`<短哈希> (<日期>) <提交标题>`）；`--from-offsite` 模式下 `DEFAULT_HEAD` 只显示短哈希，不拉取提交信息。`list` 不写 `backup.log`。无参摘要的 `STATUS` 列显示 `active`，或暂停中的 `paused (<reason>)`（见下文）。
+
+### 暂停与恢复备份（pause / resume）
+
+源仓库被清空或 refs 数量骤减时，若 `auto_pause_on_anomaly` 为 `true`（默认），当轮记 `ERROR` 并自动把该仓库标记为暂停，后续 `backup` 直接跳过它（记 `WARNING`，不置退出码错误，避免定时任务持续误报）。确认源仓库状态无误后，用 `resume` 恢复：
+
+```bash
+safelyclone pause my-project                      # 手动暂停（--detail TEXT 自定义原因）
+safelyclone resume my-project                     # 恢复；默认删除旧基线，下次备份按当前源仓库状态重建
+safelyclone resume my-project --keep-baseline     # 源仓库已自行恢复原状时保留旧基线校验
+```
+
+暂停状态不写 `config.json`，而是存放在 `<backup_root>/state/<name>.pause.json`（含暂停时间、原因枚举 `upstream_empty` / `ref_drop` / `manual`、详情与触发轮次 `run_id`）。它与裸仓库目录分离，因此首次 clone 之前也能手动暂停。`pause`/`resume` 都不写 `backup.log`；对未暂停的仓库执行 `resume` 时打印提示并以 `0` 返回。触发自动暂停的那一轮退出码仍为 `1`（源端清空跳过 snapshot/fsck 与异地推送并保留旧基线；refs 骤减仍执行本地 snapshot 与 `git fsck`、但跳过当轮异地推送）。`auto_pause_on_anomaly` 为 `false` 时仅记 `ERROR`、保持原有行为，不写暂停状态。
 
 ### 恢复
 
@@ -106,6 +132,7 @@ sudo yum install git python3
 ├── repos/my-project.git/               # bare mirror，实际 Git 对象与 refs
 ├── snapshots/my-project-<run-id>.txt   # 每轮 fetch 后的 refs 清单
 ├── logs/backup.log                     # 运行日志
+├── state/my-project.pause.json         # 暂停状态（仅暂停中的仓库存在）
 └── safelyclone-lock/                   # 运行锁目录，仅在脚本运行期间存在
 ```
 
@@ -140,6 +167,7 @@ copy config.example.json config.json      # Windows
   "snapshot_keep_days": 30,
   "ref_drop_alert_ratio": 80,
   "git_timeout": 600,
+  "auto_pause_on_anomaly": true,
   "repositories": [
     {
       "name": "my-project",
@@ -157,6 +185,7 @@ copy config.example.json config.json      # Windows
 - `snapshot_keep_days`：refs 文本快照保留天数。缺省或 `null` 视为 `0`；必须是整数（接受整数字符串如 `"30"`），其他值会在启动时直接报错并以退出码 `1` 结束。设为 `0` 或负数表示不自动清理。
 - `ref_drop_alert_ratio`：refs 数量骤减告警阈值（百分比，`0`–`100`）。缺省或 `null` 视为 `0`（关闭）。非 0 时，每轮用 `git ls-remote` 探测源仓库的 refs 总数，与上一轮记录（保存在 mirror 内的 `safelyclone-upstream-refs.txt`）比较：低于上一轮数量的该百分比（向上取整）就记 `ERROR` 并使整轮退出码为 `1`（备份本身继续执行），日志会列出消失的 ref；上一轮非零而本轮归零按“源仓库可能已被清空”处理，记 `ERROR` 并跳过该仓库的后续步骤。建议 `80`。
 - `git_timeout`：`safelyclone` 专用，可选。网络类 git 命令（clone、fetch、ls-remote、push）的超时秒数，缺省或 `null` 视为 `600`；必须是正整数，否则启动时报错并以退出码 `1` 结束。超时会被记为该步骤失败，不会让进程无限期挂起。
+- `auto_pause_on_anomaly`：可选，缺省或 `null` 视为 `true`；其余必须是严格 JSON 布尔（`true`/`false`），字符串或数字会在启动时报错并以退出码 `1` 结束。为 `true` 时，源仓库被清空或 refs 骤减会额外写入 `<backup_root>/state/<name>.pause.json`，使后续备份跳过该仓库；详见上文「暂停与恢复备份」。
 - `offsite_mirror_url`：当前仓库的异地 bare Git 仓库地址。空字符串表示不启用异地复制。每个仓库都必须使用独立的目标地址。
 - `repositories`：需备份的仓库列表。`name` 用于本地目录名（全局不可重复），`url` 是源仓库地址。
 
@@ -207,7 +236,7 @@ chmod +x backup.sh
 
 任意仓库的 clone、固定 ref、fetch、snapshot、`git fsck` 或异地推送失败时，会记录 `ERROR` 并在处理完其余仓库后以退出码 `1` 结束。计划任务、CI 或监控应把非零退出码视为备份失败。
 
-源仓库为空（没有任何分支和 tag）时，该仓库记 `WARNING` 并跳过 snapshot、`git fsck` 与异地推送，不影响整轮退出码。这类仓库没有可备份的内容；若它是“首次备份前已被清空”造成的，脚本无法凭空恢复旧历史。若上一轮源仓库仍有 refs 而本轮被清空，则按 refs 骤减记 `ERROR`（见 `ref_drop_alert_ratio`）。
+源仓库为空（没有任何分支和 tag）时，该仓库记 `WARNING` 并跳过 snapshot、`git fsck` 与异地推送，不影响整轮退出码。这类仓库没有可备份的内容；若它是“首次备份前已被清空”造成的，脚本无法凭空恢复旧历史。若上一轮源仓库仍有 refs 而本轮被清空，则按 refs 骤减记 `ERROR`（见 `ref_drop_alert_ratio`），并在 `auto_pause_on_anomaly` 开启时自动暂停该仓库：此后各轮跳过它并返回 `0`，直到执行 `safelyclone resume <name>`。
 
 ### 子模块与 Git LFS
 

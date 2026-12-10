@@ -19,6 +19,7 @@ from .config import Config, Repository
 from .git_ops import GitError, GitRunner, first_error, iter_lines
 from .inspector import inspect_repository, report_inspection
 from .lock import LockError, RunLock
+from .pause import REASON_REF_DROP, REASON_UPSTREAM_EMPTY, read_pause, write_pause
 
 __all__ = ["LOG_FILE_NAME", "UPSTREAM_STATE_FILE", "new_run_id", "run_backup"]
 
@@ -47,9 +48,10 @@ def run_backup(
     repos_dir = backup_root / "repos"
     snapshots_dir = backup_root / "snapshots"
     logs_dir = backup_root / "logs"
+    state_dir = backup_root / "state"
 
     try:
-        for directory in (repos_dir, snapshots_dir, logs_dir):
+        for directory in (repos_dir, snapshots_dir, logs_dir, state_dir):
             directory.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
         print(f"错误: 无法创建备份目录 {backup_root}: {exc}", file=sys.stderr)
@@ -136,6 +138,20 @@ def _backup_repository(
     repo_path = repos_dir / f"{name}.git"
     run_id = new_run_id()
 
+    # 已暂停仓库：跳过全部 Git 操作；属预期状态，不置 had_errors
+    pause_info = read_pause(config.backup_root, name)
+    if pause_info is not None:
+        logger.warning(
+            "%s : 仓库处于暂停状态（原因: %s, 时间: %s, 详情: %s），跳过本次备份；"
+            "确认无误后请执行 safelyclone resume %s",
+            name,
+            pause_info.reason,
+            pause_info.paused_at,
+            pause_info.detail,
+            name,
+        )
+        return True
+
     logger.info("")
     logger.info("========== %s ==========", name)
     logger.info("Remote: %s", url)
@@ -176,7 +192,7 @@ def _backup_repository(
         return False
 
     # 源仓库状态探测（清空拦截 / 骤减告警）
-    probe_error, stop = _probe_upstream(config, repo, git, repo_path, logger)
+    probe_error, stop, skip_offsite = _probe_upstream(config, repo, git, repo_path, logger, run_id)
     had_error = probe_error
     if stop:
         return not had_error
@@ -223,11 +239,12 @@ def _backup_repository(
         return False
     logger.info("fsck 正常")
 
-    # 异地镜像同步（带防呆护栏）
-    if not repo.offsite_mirror_url:
-        logger.warning("未配置 offsite_mirror_url，已跳过异地副本")
-    elif not _sync_offsite(repo, git, repo_path, logger):
-        return False
+    # 异地镜像同步（带防呆护栏）；refs 骤减自动暂停时跳过本轮推送（已在探测阶段记 WARNING）
+    if not skip_offsite:
+        if not repo.offsite_mirror_url:
+            logger.warning("未配置 offsite_mirror_url，已跳过异地副本")
+        elif not _sync_offsite(repo, git, repo_path, logger):
+            return False
 
     logger.info("%s 完成", name)
     return not had_error
@@ -437,11 +454,14 @@ def _probe_upstream(
     git: GitRunner,
     repo_path: Path,
     logger: logging.Logger,
-) -> tuple[bool, bool]:
+    run_id: str,
+) -> tuple[bool, bool, bool]:
     """探测源仓库 refs 数量变化。
 
-    返回 (是否记 ERROR, 是否跳过该仓库后续步骤)。fetch 不传播上游删除，本地 mirror
-    的 refs 只增不减，因此每轮用 ls-remote 直接探测源仓库并与上一轮状态文件比较。
+    返回 (是否记 ERROR, 是否跳过该仓库后续步骤, 是否跳过本轮异地推送)。
+    fetch 不传播上游删除，本地 mirror 的 refs 只增不减，因此每轮用 ls-remote
+    直接探测源仓库并与上一轮状态文件比较。auto_pause_on_anomaly 为 true 时，
+    清空/骤减会写入暂停状态并保留旧基线；为 false 时保持原有行为。
     """
     name = repo.name
     url = repo.url
@@ -469,10 +489,23 @@ def _probe_upstream(
             name,
             baseline_count,
         )
-        _write_upstream_state(state_file, "", logger, name)
-        return True, True
+        if config.auto_pause_on_anomaly:
+            _auto_pause(
+                config,
+                name,
+                reason=REASON_UPSTREAM_EMPTY,
+                detail=f"源仓库 refs 数量骤减（上一轮 {baseline_count} 个，本轮 0 个）",
+                run_id=run_id,
+                logger=logger,
+            )
+            logger.warning("%s : 已自动标记为暂停，后续备份将跳过此仓库", name)
+        else:
+            _write_upstream_state(state_file, "", logger, name)
+        return True, True, True
 
     had_error = False
+    skip_offsite = False
+    auto_paused = False
     if config.ref_drop_alert_ratio > 0 and baseline_count > 0 and upstream_count >= 0:
         min_ref_count = (baseline_count * config.ref_drop_alert_ratio + 99) // 100
         if upstream_count < min_ref_count:
@@ -487,11 +520,45 @@ def _probe_upstream(
                 " ".join(vanished) if vanished else "（无）",
             )
             had_error = True
+            if config.auto_pause_on_anomaly:
+                _auto_pause(
+                    config,
+                    name,
+                    reason=REASON_REF_DROP,
+                    detail=(
+                        f"源仓库 refs 数量骤减（上一轮 {baseline_count} 个，本轮 {upstream_count} 个，"
+                        f"低于告警下限 {min_ref_count} 个）"
+                    ),
+                    run_id=run_id,
+                    logger=logger,
+                )
+                logger.warning(
+                    "%s : 已自动标记为暂停，跳过异地推送且后续备份将跳过此仓库",
+                    name,
+                )
+                skip_offsite = True
+                auto_paused = True
 
-    # 记录本轮源仓库状态（ls-remote 失败时保留旧文件不动）
-    if upstream_count >= 0:
+    # 记录本轮源仓库状态（ls-remote 失败时保留旧文件；自动暂停时保留旧基线等确认）
+    if upstream_count >= 0 and not auto_paused:
         _write_upstream_state(state_file, upstream_output, logger, name)
-    return had_error, False
+    return had_error, False, skip_offsite
+
+
+def _auto_pause(
+    config: Config,
+    name: str,
+    *,
+    reason: str,
+    detail: str,
+    run_id: str,
+    logger: logging.Logger,
+) -> None:
+    """写入自动暂停状态；失败只记 ERROR（本轮已因异常置 had_errors）。"""
+    try:
+        write_pause(config.backup_root, name, reason=reason, detail=detail, run_id=run_id)
+    except OSError as exc:
+        logger.error("%s : 无法写入暂停状态文件: %s", name, exc)
 
 
 def _read_upstream_state(path: Path) -> tuple[int, set[str]]:

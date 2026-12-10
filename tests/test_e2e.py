@@ -1,7 +1,7 @@
 """SafelyClone 端到端测试。
 
 用本地 file:// 裸仓库模拟 upstream 与 offsite，全部离线可运行：
-    python -m unittest discover -s tests -t .
+    python3 tests/test_e2e.py
 """
 
 from __future__ import annotations
@@ -123,6 +123,24 @@ class SafelyCloneTestCase(unittest.TestCase):
             code = cli.main([str(arg) for arg in args])
         return code, stdout.getvalue(), stderr.getvalue()
 
+    def run_cli_stdin(self, stdin_text: str, *args) -> tuple[int, str, str]:
+        stdout, stderr = io.StringIO(), io.StringIO()
+        old_stdin = sys.stdin
+        sys.stdin = io.StringIO(stdin_text)
+        try:
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                code = cli.main([str(arg) for arg in args])
+        finally:
+            sys.stdin = old_stdin
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def pause_path(self, name: str = REPO_NAME) -> Path:
+        return self.backup_root / "state" / f"{name}.pause.json"
+
+    def read_pause(self, name: str = REPO_NAME) -> dict:
+        return json.loads(self.pause_path(name).read_text(encoding="utf-8"))
+
+
     def base_config(self, **overrides) -> dict:
         config = {
             "backup_root": str(self.backup_root),
@@ -236,6 +254,23 @@ class ConfigValidationTests(SafelyCloneTestCase):
                 code, output = self.run_with_config(self.base_config(ref_drop_alert_ratio=bad))
                 self.assertEqual(code, 1)
                 self.assertIn("ref_drop_alert_ratio", output)
+
+    def test_auto_pause_on_anomaly_must_be_strict_bool(self):
+        for bad in ("true", 1, 0, "False"):
+            with self.subTest(value=bad):
+                code, output = self.run_with_config(self.base_config(auto_pause_on_anomaly=bad))
+                self.assertEqual(code, 1)
+                self.assertIn("auto_pause_on_anomaly", output)
+
+    def test_auto_pause_on_anomaly_defaults_to_true(self):
+        for raw, expected in (
+            ({}, True),
+            ({"auto_pause_on_anomaly": None}, True),
+            ({"auto_pause_on_anomaly": False}, False),
+        ):
+            with self.subTest(raw=raw):
+                self.config_path.write_text(json.dumps(self.base_config(**raw)), encoding="utf-8")
+                self.assertIs(load_config(self.config_path).auto_pause_on_anomaly, expected)
 
     def test_numeric_strings_and_defaults_are_accepted(self):
         self.config_path.write_text(
@@ -383,7 +418,8 @@ class ForcePushRecoveryTests(SafelyCloneTestCase):
 class UpstreamWipeAndDropAlertTests(SafelyCloneTestCase):
     def test_emptied_upstream_blocks_offsite_push(self):
         self.seed_upstream()
-        self.write_offsite_config()
+        # 关闭自动暂停以保持原行为：基线写空、不生成暂停状态（自动暂停路径见 AutoPauseTests）
+        self.write_offsite_config(auto_pause_on_anomaly=False)
         self.assertEqual(self.backup()[0], 0)
         offsite_before = self.offsite_round_ids()
         self.assertTrue(offsite_before)
@@ -593,6 +629,236 @@ class ListAndQueryTests(SafelyCloneTestCase):
         code, _, err = self.run_cli("-c", self.config_path, "list", "missing")
         self.assertEqual(code, 1)
         self.assertIn("missing", err)
+
+
+class ConfigCliTests(SafelyCloneTestCase):
+    def test_interactive_init_with_retry_and_derived_name(self):
+        target = self.root / "generated.json"
+        stdin = "\n".join(
+            [
+                str(self.backup_root),  # backup_root
+                "",  # git_proxy 跳过
+                "",  # snapshot_keep_days 默认 30
+                "200",  # ref_drop_alert_ratio 非法 → 重试
+                "50",
+                "",  # git_timeout 默认 600
+                "",  # auto_pause_on_anomaly 默认 Y
+                self.upstream.as_uri(),  # url（upstream.git → name 推导为 upstream）
+                "",  # name 采纳推导值
+                "",  # offsite 跳过
+                "n",  # 是否继续添加下一个仓库
+                "",  # 确认写入（默认 Y）
+            ]
+        ) + "\n"
+        code, out, err = self.run_cli_stdin(stdin, "-c", target, "init")
+        self.assertEqual(code, 0, err)
+        self.assertIn("ref_drop_alert_ratio", out)
+
+        raw_text = target.read_text(encoding="utf-8")
+        self.assertTrue(raw_text.endswith("\n"))
+        self.assertFalse(raw_text.startswith("\ufeff"))
+        data = json.loads(raw_text)
+        self.assertEqual(data["backup_root"], str(self.backup_root))
+        self.assertEqual(data["git_proxy"], "")
+        self.assertEqual(data["snapshot_keep_days"], 30)
+        self.assertEqual(data["ref_drop_alert_ratio"], 50)
+        self.assertEqual(data["git_timeout"], 600)
+        self.assertIs(data["auto_pause_on_anomaly"], True)
+        self.assertEqual(
+            data["repositories"],
+            [{"name": "upstream", "url": self.upstream.as_uri(), "offsite_mirror_url": ""}],
+        )
+        # 原子写入产物可被常规配置加载接受
+        loaded = load_config(target)
+        self.assertEqual(loaded.repositories[0].name, "upstream")
+
+    def test_init_overwrite_protection_and_force(self):
+        target = self.root / "existing.json"
+        target.write_text("sentinel\n", encoding="utf-8")
+
+        # 交互拒绝覆盖：退出码 0 且原文件不破坏
+        code, _, err = self.run_cli_stdin("n\n", "-c", target, "init")
+        self.assertEqual(code, 0, err)
+        self.assertEqual(target.read_text(encoding="utf-8"), "sentinel\n")
+
+        # 非交互且文件已存在、未加 --force：报错退出 1，原文件不变
+        code, _, err = self.run_cli(
+            "-c", target, "init", "--non-interactive",
+            "--backup-root", str(self.backup_root),
+            "--repo", f"demo={self.upstream.as_uri()}",
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(target.read_text(encoding="utf-8"), "sentinel\n")
+
+        # --force 直接覆盖
+        code, _, err = self.run_cli(
+            "-c", target, "init", "--force", "--non-interactive",
+            "--backup-root", str(self.backup_root),
+            "--repo", f"demo={self.upstream.as_uri()}",
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(load_config(target).repositories[0].name, "demo")
+
+    def test_add_interactive_and_non_interactive(self):
+        self.write_config()
+
+        # 交互模式：url → name 自动推导（offsite.git → offsite）→ offsite 跳过 → 确认
+        stdin = f"{self.offsite.as_uri()}\n\n\n\n"
+        code, _, err = self.run_cli_stdin(stdin, "-c", self.config_path, "add")
+        self.assertEqual(code, 0, err)
+        names = [repo["name"] for repo in json.loads(self.config_path.read_text(encoding="utf-8"))["repositories"]]
+        self.assertEqual(names, [REPO_NAME, "offsite"])
+
+        # 非交互模式：--url 触发，name 从 url 推导
+        extra = self.root / "extra.git"
+        self.init_bare(extra)
+        code, _, err = self.run_cli("-c", self.config_path, "add", "--url", extra.as_uri())
+        self.assertEqual(code, 0, err)
+        loaded = load_config(self.config_path)
+        self.assertEqual([repo.name for repo in loaded.repositories], [REPO_NAME, "offsite", "extra"])
+
+    def test_add_rejects_duplicate_name(self):
+        self.write_config()
+        code, _, err = self.run_cli(
+            "-c", self.config_path, "add", "--url", self.offsite.as_uri(), "--name", REPO_NAME
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("重复", err)
+        self.assertEqual([repo.name for repo in load_config(self.config_path).repositories], [REPO_NAME])
+
+    def test_add_without_existing_config_prompts_init(self):
+        missing = self.root / "missing.json"
+        code, _, err = self.run_cli("-c", missing, "add", "--url", self.upstream.as_uri())
+        self.assertEqual(code, 1)
+        self.assertIn("init", err)
+
+class AutoPauseTests(SafelyCloneTestCase):
+    def _seed_branches(self, *branches: str) -> None:
+        self.commit("README.md", "hello\n", "init")
+        self.push()
+        for branch in branches:
+            self.git("-C", str(self.work), "branch", branch)
+            self.git("-C", str(self.work), "push", "origin", branch)
+
+    def _delete_upstream_refs(self, *refnames: str) -> None:
+        for ref in refnames:
+            self.git("-C", str(self.upstream), "update-ref", "-d", ref)
+
+    def test_upstream_empty_auto_pauses_then_skips_without_error(self):
+        self.seed_upstream()
+        self.write_offsite_config()
+        self.assertEqual(self.backup()[0], 0)
+        offsite_before = self.offsite_round_ids()
+        self.assertTrue(offsite_before)
+
+        refs = self.git("-C", str(self.upstream), "for-each-ref", "--format=%(refname)").stdout.split()
+        self.assertTrue(refs)
+        self._delete_upstream_refs(*refs)
+
+        code, _, _ = self.backup()
+        self.assertEqual(code, 1)
+        self.assertTrue(self.pause_path().is_file())
+        pause = self.read_pause()
+        self.assertEqual(pause["reason"], "upstream_empty")
+        self.assertTrue(pause["run_id"])
+        self.assertIn("已自动标记为暂停", self.log_text())
+        # 旧基线保留不覆写，异地未同步空状态
+        self.assertTrue((self.mirror_path() / STATE_FILE).read_text(encoding="utf-8").strip())
+        self.assertEqual(self.offsite_round_ids(), offsite_before)
+
+        snapshots_before = self.snapshot_files()
+        rounds_before = self.local_round_ids()
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertIn("仓库处于暂停状态", self.log_text())
+        self.assertIn(f"safelyclone resume {REPO_NAME}", self.log_text())
+        self.assertEqual(self.snapshot_files(), snapshots_before)
+        self.assertEqual(self.local_round_ids(), rounds_before)
+
+    def test_ref_drop_auto_pauses_skips_offsite_and_resume_rebuilds_baseline(self):
+        self._seed_branches("b1", "b2", "b3")
+        self.write_offsite_config(ref_drop_alert_ratio=50)
+        self.assertEqual(self.backup()[0], 0)
+        snapshots_before = self.snapshot_files()
+        offsite_before = self.git("ls-remote", str(self.offsite)).stdout
+
+        self._delete_upstream_refs("refs/heads/b1", "refs/heads/b2", "refs/heads/b3")
+
+        code, _, _ = self.backup()
+        self.assertEqual(code, 1)
+        pause = self.read_pause()
+        self.assertEqual(pause["reason"], "ref_drop")
+        self.assertTrue(pause["run_id"])
+        # 本地仍生成 snapshot（保留异常现场），异地未被推送覆盖
+        self.assertGreater(len(self.snapshot_files()), len(snapshots_before))
+        self.assertIn("跳过异地推送", self.log_text())
+        self.assertEqual(self.git("ls-remote", str(self.offsite)).stdout, offsite_before)
+
+        code, out, err = self.run_cli("-c", self.config_path, "list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("STATUS", out)
+        self.assertIn("paused (ref_drop)", out)
+
+        code, _, err = self.run_cli("-c", self.config_path, "resume", REPO_NAME)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.pause_path().exists())
+        self.assertFalse((self.mirror_path() / STATE_FILE).exists())
+
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertTrue((self.mirror_path() / STATE_FILE).read_text(encoding="utf-8").strip())
+
+        code, out, err = self.run_cli("-c", self.config_path, "list")
+        self.assertEqual(code, 0, err)
+        self.assertIn("active", out)
+        self.assertNotIn("paused", out)
+
+    def test_auto_pause_disabled_does_not_write_pause_state(self):
+        self._seed_branches("b1", "b2", "b3")
+        self.write_offsite_config(ref_drop_alert_ratio=50, auto_pause_on_anomaly=False)
+        self.assertEqual(self.backup()[0], 0)
+
+        self._delete_upstream_refs("refs/heads/b1", "refs/heads/b2", "refs/heads/b3")
+
+        code, _, _ = self.backup()
+        self.assertEqual(code, 1)
+        self.assertFalse(self.pause_path().exists())
+
+    def test_manual_pause_before_first_clone(self):
+        self.seed_upstream()
+        self.write_config()
+
+        code, out, err = self.run_cli("-c", self.config_path, "pause", REPO_NAME)
+        self.assertEqual(code, 0, err)
+        pause = self.read_pause()
+        self.assertEqual(pause["reason"], "manual")
+        self.assertIsNone(pause["run_id"])
+
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.mirror_path().exists())
+        self.assertIn("仓库处于暂停状态", self.log_text())
+
+        code, _, err = self.run_cli("-c", self.config_path, "resume", REPO_NAME)
+        self.assertEqual(code, 0, err)
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+        self.assertTrue(self.mirror_path().is_dir())
+
+    def test_pause_resume_unknown_and_not_paused(self):
+        self.write_config()
+        code, _, err = self.run_cli("-c", self.config_path, "pause", "missing")
+        self.assertEqual(code, 1)
+        self.assertIn("missing", err)
+
+        code, _, err = self.run_cli("-c", self.config_path, "resume", "missing")
+        self.assertEqual(code, 1)
+        self.assertIn("missing", err)
+
+        # 未暂停时 resume 为成功返回
+        code, out, err = self.run_cli("-c", self.config_path, "resume", REPO_NAME)
+        self.assertEqual(code, 0, err)
+        self.assertIn("未处于暂停状态", out)
 
 
 if __name__ == "__main__":

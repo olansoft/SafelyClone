@@ -136,6 +136,31 @@ def _build_parser() -> argparse.ArgumentParser:
     restore_parser.add_argument("--mode", choices=("worktree", "bare"), default="worktree", help="输出形态")
     restore_parser.add_argument("--from-offsite", action="store_true", help="从异地镜像恢复")
 
+    init_parser = subparsers.add_parser("init", parents=[common], help="交互式生成新的 config.json")
+    init_parser.add_argument("--non-interactive", action="store_true", help="非交互模式（必填项用参数提供）")
+    init_parser.add_argument("--force", action="store_true", help="跳过覆盖询问直接覆盖已有配置文件")
+    init_parser.add_argument("--backup-root", metavar="PATH", help="备份根目录（非交互必填）")
+    init_parser.add_argument("--git-proxy", metavar="URL", help="Git 代理地址（可选）")
+    init_parser.add_argument("--snapshot-keep-days", metavar="N", help="snapshot 保留天数（可选）")
+    init_parser.add_argument("--ref-drop-alert-ratio", metavar="N", help="refs 骤减告警阈值百分比（可选）")
+    init_parser.add_argument("--git-timeout", metavar="N", help="Git 网络命令超时秒数（可选）")
+    init_parser.add_argument("--no-auto-pause", action="store_true", help="关闭源仓库异常自动暂停")
+    init_parser.add_argument("--repo", action="append", metavar="NAME=URL[|OFFSITE_URL]", help="仓库（非交互必填，可重复）")
+
+    add_parser = subparsers.add_parser("add", parents=[common], help="向已有 config.json 追加单个仓库")
+    add_parser.add_argument("--url", metavar="URL", help="源仓库地址；提供时进入非交互模式")
+    add_parser.add_argument("--name", metavar="NAME", help="仓库名；缺省时从 --url 推导")
+    add_parser.add_argument("--offsite", metavar="URL", help="异地镜像地址（可选）")
+    add_parser.add_argument("--non-interactive", action="store_true", help="非交互模式（需同时提供 --url）")
+
+    pause_parser = subparsers.add_parser("pause", parents=[common], help="手动暂停仓库的备份")
+    pause_parser.add_argument("repo", metavar="REPO", help="仓库名")
+    pause_parser.add_argument("--detail", metavar="TEXT", help="暂停原因说明（默认：手动暂停）")
+
+    resume_parser = subparsers.add_parser("resume", parents=[common], help="恢复已暂停仓库的备份")
+    resume_parser.add_argument("repo", metavar="REPO", help="仓库名")
+    resume_parser.add_argument("--keep-baseline", action="store_true", help="保留旧的源仓库状态基线（默认删除并在下次备份重建）")
+
     return parser
 
 
@@ -174,6 +199,90 @@ def _run_list(config: Config, args: argparse.Namespace) -> int:
     )
 
 
+def _run_init(args: argparse.Namespace) -> int:
+    # init 不加载已有配置：文件可能尚不存在、也可能正是要被覆盖的旧文件
+    target = Path(args.config).expanduser() if args.config else Path.cwd() / "config.json"
+
+    from .config_cli import run_init
+
+    return run_init(
+        target,
+        non_interactive=bool(args.non_interactive),
+        force=bool(args.force),
+        backup_root=args.backup_root,
+        git_proxy=args.git_proxy,
+        snapshot_keep_days=args.snapshot_keep_days,
+        ref_drop_alert_ratio=args.ref_drop_alert_ratio,
+        git_timeout=args.git_timeout,
+        no_auto_pause=bool(args.no_auto_pause),
+        repos_arg=list(args.repo or []),
+    )
+
+
+def _run_add(args: argparse.Namespace) -> int:
+    # add 自行处理“配置文件不存在”并提示先执行 init
+    from .config_cli import run_add
+
+    return run_add(
+        resolve_config_path(args.config),
+        url=args.url,
+        name=args.name,
+        offsite=args.offsite,
+        non_interactive=bool(args.non_interactive),
+    )
+
+
+def _run_pause(config: Config, args: argparse.Namespace) -> int:
+    from .pause import REASON_MANUAL, is_paused, write_pause
+
+    repo = config.find_repo(args.repo)
+    if repo is None:
+        print(f"错误: 配置中不存在仓库: {args.repo}", file=sys.stderr)
+        return EXIT_ERROR
+
+    detail = args.detail.strip() if args.detail and args.detail.strip() else "手动暂停"
+    already = is_paused(config.backup_root, repo.name)
+    try:
+        write_pause(config.backup_root, repo.name, reason=REASON_MANUAL, detail=detail, run_id=None)
+    except OSError as exc:
+        print(f"错误: 无法写入暂停状态: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if already:
+        print(f"{repo.name} 已处于暂停状态，已更新暂停信息（{detail}）")
+    else:
+        print(f"{repo.name} 已暂停（{detail}）")
+    return EXIT_OK
+
+
+def _run_resume(config: Config, args: argparse.Namespace) -> int:
+    from .pause import remove_pause
+
+    repo = config.find_repo(args.repo)
+    if repo is None:
+        print(f"错误: 配置中不存在仓库: {args.repo}", file=sys.stderr)
+        return EXIT_ERROR
+
+    if not remove_pause(config.backup_root, repo.name):
+        print(f"{repo.name} 未处于暂停状态")
+        return EXIT_OK
+
+    if args.keep_baseline:
+        print(f"{repo.name} 已恢复，旧的源仓库状态基线已保留。")
+        return EXIT_OK
+
+    from .backup import UPSTREAM_STATE_FILE
+
+    baseline = config.backup_root / "repos" / f"{repo.name}.git" / UPSTREAM_STATE_FILE
+    try:
+        baseline.unlink(missing_ok=True)
+    except OSError as exc:
+        print(f"错误: 暂停状态已删除，但无法删除旧基线 {baseline}: {exc}", file=sys.stderr)
+        return EXIT_ERROR
+    print(f"{repo.name} 已恢复，旧的源仓库状态基线已删除，下一次备份将以当前源仓库状态重建基线。")
+    return EXIT_OK
+
+
 def _run_restore(config: Config, args: argparse.Namespace) -> int:
     from . import restore
 
@@ -196,6 +305,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.print_help()
         return EXIT_ERROR
 
+    # init 生成新配置、add 追加仓库：两者都不先按“已有完整配置”加载校验
+    if args.command == "init":
+        return _run_init(args)
+    if args.command == "add":
+        return _run_add(args)
+
     try:
         config = load_config(resolve_config_path(args.config))
     except ConfigError as exc:
@@ -217,6 +332,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _run_list(config, args)
         if args.command == "restore":
             return _run_restore(config, args)
+        if args.command == "pause":
+            return _run_pause(config, args)
+        if args.command == "resume":
+            return _run_resume(config, args)
     except (GitError, RestoreError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
         return EXIT_ERROR

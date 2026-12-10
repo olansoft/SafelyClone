@@ -17,7 +17,9 @@ __all__ = [
     "Config",
     "ConfigError",
     "Repository",
+    "config_from_raw",
     "default_config_candidates",
+    "derive_repo_name",
     "load_config",
     "resolve_config_path",
 ]
@@ -50,6 +52,8 @@ class Config:
     ref_drop_alert_ratio: int
     git_timeout: int
     repositories: tuple[Repository, ...]
+    # 缺省或 null 视为 True；见 config_from_raw 的严格 bool 校验
+    auto_pause_on_anomaly: bool = True
 
     def find_repo(self, name: str) -> Repository | None:
         for repo in self.repositories:
@@ -118,6 +122,24 @@ def load_config(path: Path) -> Config:
     except ValueError as exc:
         raise ConfigError(f"解析 config.json 失败: {exc}") from exc
 
+    return config_from_raw(raw)
+
+
+def derive_repo_name(url: str) -> str:
+    """从 URL 末段推导仓库名：去除末尾 `/` 与 `.git` 后缀；无法推导时返回空串。"""
+    text = (url or "").strip().rstrip("/")
+    if not text:
+        return ""
+    cut = max(text.rfind("/"), text.rfind(":"))
+    segment = text[cut + 1 :] if cut >= 0 else text
+    segment = segment.strip().rstrip("/")
+    if segment.endswith(".git"):
+        segment = segment[: -len(".git")]
+    return segment.strip()
+
+
+def config_from_raw(raw: Any) -> Config:
+    """把已解析的 JSON 对象校验为 Config（load_config 与交互生成共用同一套规则）。"""
     if not isinstance(raw, dict):
         raise ConfigError("config.json 顶层必须是对象")
 
@@ -143,6 +165,14 @@ def load_config(path: Path) -> Config:
     if git_timeout <= 0:
         raise ConfigError("config.json 中 git_timeout 必须是正整数（秒）")
 
+    raw_auto_pause = raw.get("auto_pause_on_anomaly")
+    if raw_auto_pause is None:
+        auto_pause_on_anomaly = True
+    elif isinstance(raw_auto_pause, bool):
+        auto_pause_on_anomaly = raw_auto_pause
+    else:
+        raise ConfigError("config.json 中 auto_pause_on_anomaly 必须是布尔值（true/false）")
+
     return Config(
         backup_root=backup_root,
         git_proxy=git_proxy,
@@ -150,6 +180,7 @@ def load_config(path: Path) -> Config:
         ref_drop_alert_ratio=ref_drop_alert_ratio,
         git_timeout=git_timeout,
         repositories=_parse_repositories(raw.get("repositories")),
+        auto_pause_on_anomaly=auto_pause_on_anomaly,
     )
 
 
