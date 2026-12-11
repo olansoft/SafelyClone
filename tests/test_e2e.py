@@ -18,12 +18,14 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from safelyclone import cli  # noqa: E402
+from safelyclone import cli, git_ops  # noqa: E402
 from safelyclone.config import load_config  # noqa: E402
 
 REPO_NAME = "demo"
@@ -549,6 +551,80 @@ class SubmoduleAndLfsDetectionTests(SafelyCloneTestCase):
         self.assertEqual(code, 0, err)
         self.assertIn("Git LFS", out)
         self.assertIn("子模块", out)
+
+
+class GitRunnerStdinProtocolTests(unittest.TestCase):
+    """`git update-ref --stdin` 的 payload 必须以 bytes 送入，避免平台换行转换。
+
+    Windows 下 ``subprocess`` 的文本模式用 ``newline=None`` 的 TextIOWrapper 包装
+    stdin，会把 ``\n`` 翻译成 ``\r\n``；Git 的行式协议只认 LF，行尾 CR 会报
+    ``expected SP but got: ?``（回归用例，锁定根因而非平台现象）。
+    """
+
+    def test_payload_is_sent_as_lf_bytes_without_text_mode(self):
+        payload = (
+            "update refs/backup/20261211-164447-446/heads/diag/165-state-publish "
+            + "1" * 40
+            + "\nupdate refs/backup/20261211-164447-446/heads/main "
+            + "2" * 40
+            + "\n"
+        )
+        captured: dict = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured.update(kwargs)
+            return SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
+
+        with mock.patch.object(git_ops, "ensure_git", lambda: "git"), mock.patch.object(
+            git_ops.subprocess, "run", fake_run
+        ):
+            runner = git_ops.GitRunner()
+            result = runner.local(["update-ref", "--stdin"], input_text=payload)
+
+        stdin = captured["input"]
+        self.assertIsInstance(stdin, bytes)
+        self.assertEqual(stdin, payload.encode("utf-8"))
+        self.assertNotIn(b"\r", stdin)
+        # 未开启文本模式：传 str 需要 text=True，而它会触发平台换行翻译
+        self.assertNotIn("text", captured)
+        self.assertNotIn("encoding", captured)
+
+        # 返回值封装为 str，且换行统一为 LF
+        self.assertEqual(result.returncode, 0)
+        self.assertIsInstance(result.stdout, str)
+
+    def test_decode_output_normalizes_crlf(self):
+        self.assertEqual(git_ops.decode_output(b"a\r\nb\r\n"), "a\nb\n")
+        self.assertEqual(git_ops.decode_output(b"a\nb\n"), "a\nb\n")
+        self.assertEqual(git_ops.decode_output(None), "")
+        self.assertEqual(git_ops.decode_output(b""), "")
+
+
+class ProtectedRefStdinIntegrationTests(SafelyCloneTestCase):
+    """带斜杠的 ref 名（如 heads/diag/165-state-publish）必须能写入保护轮次。"""
+
+    def test_nested_branch_names_are_pinned_and_files_use_lf(self):
+        self.commit("README.md", "hello\n", "init")
+        self.push()
+        for branch in ("diag/165-state-publish", "release/2026/q4"):
+            self.git("-C", str(self.work), "branch", branch)
+            self.git("-C", str(self.work), "push", "origin", branch)
+
+        self.write_config()
+        code, _, err = self.backup()
+        self.assertEqual(code, 0, err)
+
+        round_id = self.local_round_ids()[-1]
+        refs = self.git(
+            "-C", str(self.mirror_path()), "for-each-ref", "--format=%(refname)", f"refs/backup/{round_id}"
+        ).stdout.split()
+        for branch in ("diag/165-state-publish", "release/2026/q4"):
+            self.assertIn(f"refs/backup/{round_id}/heads/{branch}", refs)
+
+        # 快照与上游状态文件只允许 LF，杜绝跨平台换行污染
+        for path in [self.mirror_path() / STATE_FILE, *sorted(self.snapshot_files())]:
+            self.assertNotIn("\r", path.read_text(encoding="utf-8"))
 
 
 class RunLockTests(SafelyCloneTestCase):

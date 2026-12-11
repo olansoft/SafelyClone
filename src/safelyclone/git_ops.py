@@ -4,6 +4,12 @@
 注入 `url.<代理><源URL>.insteadOf=<源URL>`，临时重写访问地址；mirror 的 origin
 始终保存原始源 URL。代理只作用于源仓库操作，异地仓库（offsite_mirror_url）
 不注入代理，与 backup.sh / backup.ps1 行为一致。
+
+**不使用 subprocess 的文本模式**：Windows 下 `text=True` 会用 `newline=None` 的
+TextIOWrapper 包装 stdin，把写入的 `\\n` 翻译成 `\\r\\n`，而 `git update-ref --stdin`
+等协议只接受 LF 结尾的命令，行尾 CR 会被 Git 报为
+`expected SP but got: ?`。因此 payload 一律编码为 bytes 后送入 stdin，
+stdout/stderr 也按 bytes 读取并自行解码、统一换行。
 """
 
 from __future__ import annotations
@@ -11,14 +17,35 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, Sequence
 
-__all__ = ["GitError", "GitRunner", "ensure_git"]
+__all__ = ["GitError", "GitResult", "GitRunner", "decode_output", "ensure_git"]
 
 
 class GitError(Exception):
     """git 不可用、调用失败或超时。"""
+
+
+@dataclass(frozen=True)
+class GitResult:
+    """一次 git 调用的结果。
+
+    与 ``subprocess.CompletedProcess`` 的差异：``stdout`` / ``stderr`` 恒为 ``str``，
+    且换行统一为 LF（Windows 上 git 的输出可能带 CRLF）。
+    """
+
+    returncode: int
+    stdout: str
+    stderr: str
+
+
+def decode_output(stream: bytes | None) -> str:
+    """把 git 的 bytes 输出解码为文本并统一换行为 LF。"""
+    if not stream:
+        return ""
+    return stream.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
 def ensure_git() -> str:
@@ -52,7 +79,7 @@ class GitRunner:
         input_text: str | None = None,
         merge_stderr: bool = False,
         extra_env: dict[str, str] | None = None,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> GitResult:
         env = os.environ.copy()
         if proxy_url and self.git_proxy:
             env["GIT_CONFIG_COUNT"] = "1"
@@ -65,12 +92,12 @@ class GitRunner:
         kwargs: dict = {
             "cwd": str(cwd) if cwd is not None else None,
             "env": env,
-            "input": input_text,
-            "text": True,
-            "encoding": "utf-8",
-            "errors": "replace",
             "timeout": timeout,
         }
+        if input_text is not None:
+            # 必须传 bytes：传 str 需要 text=True，而它的 TextIOWrapper 在 Windows
+            # 上会把 \n 翻译成 \r\n，破坏 update-ref --stdin 的逐行协议。
+            kwargs["input"] = input_text.encode("utf-8")
         if merge_stderr:
             kwargs["stdout"] = subprocess.PIPE
             kwargs["stderr"] = subprocess.STDOUT
@@ -78,11 +105,17 @@ class GitRunner:
             kwargs["capture_output"] = True
 
         try:
-            return subprocess.run(cmd, **kwargs)
+            proc = subprocess.run(cmd, **kwargs)
         except subprocess.TimeoutExpired as exc:
             raise GitError(f"git {' '.join(cmd[1:])} 超时（超过 {timeout} 秒）") from exc
         except OSError as exc:
             raise GitError(f"无法执行 git: {exc}") from exc
+
+        return GitResult(
+            returncode=proc.returncode,
+            stdout=decode_output(proc.stdout),
+            stderr=decode_output(proc.stderr),
+        )
 
     def local(
         self,
@@ -91,7 +124,7 @@ class GitRunner:
         cwd: Path | str | None = None,
         input_text: str | None = None,
         merge_stderr: bool = False,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> GitResult:
         return self.run(args, cwd=cwd, input_text=input_text, merge_stderr=merge_stderr)
 
     def source(
@@ -101,7 +134,7 @@ class GitRunner:
         *,
         cwd: Path | str | None = None,
         c_locale: bool = False,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> GitResult:
         """源仓库操作；``c_locale=True`` 时强制 LC_ALL=C，便于按英文输出解析。"""
         extra_env = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"} if c_locale else None
         return self.run(
@@ -117,7 +150,7 @@ class GitRunner:
         args: Sequence[str],
         *,
         cwd: Path | str | None = None,
-    ) -> subprocess.CompletedProcess[str]:
+    ) -> GitResult:
         return self.run(args, cwd=cwd, timeout=self.timeout)
 
 
@@ -132,7 +165,7 @@ def tail(output: str | None, limit: int = 200) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-def first_error(proc: subprocess.CompletedProcess[str]) -> str:
+def first_error(proc: GitResult) -> str:
     """把退出码与 stderr 末尾拼成一句可读的失败原因。"""
     detail = tail(proc.stderr) or tail(proc.stdout)
     message = f"Git 退出码: {proc.returncode}"
