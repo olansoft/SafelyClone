@@ -4,6 +4,8 @@ SafelyClone 面向使用者的变更记录。新版本在最上面，条目按 `
 
 ## [Unreleased]
 
+## [1.3.1] - 2026-12-11
+
 ### Fixed
 
 - Windows 上备份在「固定保护 refs」阶段失败（`固定保护 refs 失败（Git 退出码: 128；fatal: update refs/…: expected SP but got: ?）`）：此前用 `subprocess` 文本模式向 `git update-ref --stdin` 写 payload，Windows 的 TextIOWrapper（`newline=None`）会把每个 `\n` 改写成 `\r\n`，而该行式协议只接受 LF，行尾 CR 被 Git 显示为 `?`。现改为把 payload 编码为 bytes 后送入 stdin，不再开启文本模式；stdout/stderr 也改为按 bytes 读取后自行解码并统一为 LF，避免同类平台换行差异。
